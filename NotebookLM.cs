@@ -151,7 +151,7 @@ class MainForm : Form {
             '  top: 0;',
             '  right: 0;',
             `  width: ${BAR_WIDTH}px;`,
-            '  height: 56px;',
+            '  height: 64px;',
             '  display: flex;',
             '  align-items: center;',
             '  justify-content: flex-end;',
@@ -192,98 +192,46 @@ class MainForm : Form {
             '  background: currentColor;',
             '}',
         ].join('\n');
+
+        // Exact surgical offsets for notebook.google.com / notebooklm.google.com
+        if (/notebook(lm)?\.google\.com/i.test(location.hostname)) {
+            const ogbRight = BAR_WIDTH + SAFE_GAP; // 118px
+            style.textContent += '\n' + [
+                // Shift Google OneBar (apps grid + avatar, 96px wide) left of window controls
+                '.boqOnegoogleliteOgbOneGoogleBar {',
+                `  right: ${ogbRight}px !important;`,
+                '}',
+                // Shift NotebookLM header content row left by the same 110px
+                'page-header > .container {',
+                `  margin-right: ${BAR_WIDTH + 2}px !important;`,
+                '  box-sizing: border-box !important;',
+                '}',
+            ].join('\n');
+        }
         (document.head || document.documentElement).appendChild(style);
     }
 
-    // Reserve right space on the actual header / top-right cluster so PRO, apps icon,
-    // and Google avatar are ALL cleanly visible left of the divider.
+    // Also keep bar height aligned with the live header band and handle fallback layouts
     function reserveTopRightSpace() {
-        if (!location.hostname.includes('notebooklm.google.com') || !document.body) return;
+        if (!/notebook(lm)?\.google\.com/i.test(location.hostname) || !document.body) return;
         const bar = document.getElementById(BAR_ID);
         if (!bar) return;
 
-        const reservePx = BAR_WIDTH + SAFE_GAP;
-        const safeRightEdge = window.innerWidth - reservePx;
-
-        // 1. Align bar height with header and clamp any standard header row width
-        const headerBands = document.querySelectorAll('header, mat-toolbar, [role=""banner""], .header-container, welcome-page header');
-        for (const h of headerBands) {
-            const r = h.getBoundingClientRect();
-            if (r.top <= 8 && r.height >= 40 && r.height <= 88 && r.width >= window.innerWidth * 0.6) {
-                const cs = getComputedStyle(h);
-                if (cs.position === 'fixed' || cs.position === 'absolute') {
-                    h.style.setProperty('right', reservePx + 'px', 'important');
-                    h.style.setProperty('width', 'auto', 'important');
-                } else {
-                    h.style.setProperty('width', 'calc(100vw - ' + reservePx + 'px)', 'important');
-                    h.style.setProperty('max-width', 'calc(100vw - ' + reservePx + 'px)', 'important');
-                    h.style.setProperty('box-sizing', 'border-box', 'important');
-                }
+        const ogb = document.querySelector('.boqOnegoogleliteOgbOneGoogleBar');
+        if (ogb) {
+            const r = ogb.getBoundingClientRect();
+            if (r.height >= 40 && r.height <= 88) {
                 bar.style.height = Math.round(r.height) + 'px';
             }
+            return;
         }
 
-        // 2. Scan visible top-bar items including iframes (Google OneBar)
-        const items = document.querySelectorAll(
-            'button, a, img, iframe, [role=""button""], [role=""link""], [aria-label]'
-        );
-        const offending = [];
-        for (let i = 0; i < items.length; i++) {
-            const el = items[i];
-            if (bar.contains(el)) continue;
-            const r = el.getBoundingClientRect();
-            if (r.width < 12 || r.height < 12) continue;
-            if (r.top < -4 || r.bottom > 84) continue;
-            const cs = getComputedStyle(el);
-            if (cs.visibility === 'hidden' || cs.display === 'none' || parseFloat(cs.opacity) < 0.05) continue;
-            if (r.right > safeRightEdge + 2) {
-                offending.push({ el, right: r.right });
-            }
-        }
-        if (offending.length === 0) return;
-
-        // 3. Shift the highest top-bar row or fixed/absolute cluster containing offending elements
-        const seen = new Set();
-        for (const item of offending) {
-            let shifted = false;
-            let el = item.el;
-            while (el && el !== document.body && el !== document.documentElement) {
-                const r = el.getBoundingClientRect();
-                const cs = getComputedStyle(el);
-                if (r.top <= 16 && r.height >= 28 && r.height <= 96) {
-                    if (cs.position === 'fixed' || cs.position === 'absolute') {
-                        if (!seen.has(el)) {
-                            seen.add(el);
-                            const cur = parseFloat(cs.right) || 0;
-                            const need = Math.ceil(r.right - safeRightEdge);
-                            if (need > 0) {
-                                el.style.setProperty('right', (cur + need) + 'px', 'important');
-                            }
-                        }
-                        shifted = true;
-                        break;
-                    }
-                    if (r.width >= window.innerWidth * 0.72) {
-                        if (!seen.has(el)) {
-                            seen.add(el);
-                            el.style.setProperty('width', 'calc(100vw - ' + reservePx + 'px)', 'important');
-                            el.style.setProperty('max-width', 'calc(100vw - ' + reservePx + 'px)', 'important');
-                            el.style.setProperty('box-sizing', 'border-box', 'important');
-                            bar.style.height = Math.round(r.height) + 'px';
-                        }
-                        shifted = true;
-                        break;
-                    }
-                }
-                el = el.parentElement;
-            }
-            if (!shifted) {
-                const p = item.el.parentElement || item.el;
-                if (!seen.has(p)) {
-                    seen.add(p);
-                    const cur = parseFloat(getComputedStyle(p).marginRight) || 0;
-                    p.style.setProperty('margin-right', (cur + Math.ceil(item.right - safeRightEdge)) + 'px', 'important');
-                }
+        const headerBands = document.querySelectorAll('notebook-header, header, mat-toolbar, [role=""banner""]');
+        for (const h of headerBands) {
+            const r = h.getBoundingClientRect();
+            if (r.top <= 8 && r.height >= 40 && r.height <= 88 && r.width >= window.innerWidth * 0.65) {
+                bar.style.height = Math.round(r.height) + 'px';
+                break;
             }
         }
     }
