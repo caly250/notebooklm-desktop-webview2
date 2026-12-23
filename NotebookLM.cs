@@ -116,11 +116,13 @@ class MainForm : Form {
     }
 
     function updateTheme() {
-        const bar = document.getElementById(BAR_ID);
-        if (!bar) return;
-        const bg = getPageBg();
-        bar.setAttribute('data-theme', isDarkColor(bg) ? 'dark' : 'light');
-        bar.style.backgroundColor = bg;
+        try {
+            const bar = document.getElementById(BAR_ID);
+            if (!bar) return;
+            const bg = getPageBg();
+            bar.setAttribute('data-theme', isDarkColor(bg) ? 'dark' : 'light');
+            bar.style.backgroundColor = bg;
+        } catch (e) {}
     }
 
     function makeSvg(children) {
@@ -249,14 +251,27 @@ class MainForm : Form {
     }
 
     function ensureBar() {
-        ensureStyle();
-        if (!document.body) return;
+        try {
+            ensureStyle();
+        } catch (e) {}
+        const host = document.documentElement || document.body;
+        if (!host) return;
 
         let bar = document.getElementById(BAR_ID);
         if (!bar) {
             bar = document.createElement('div');
             bar.id = BAR_ID;
             bar.setAttribute('data-theme', 'light');
+            // Inline safety belt so buttons stay pinned even if a style rule is stripped
+            bar.style.position = 'fixed';
+            bar.style.top = '0';
+            bar.style.right = '0';
+            bar.style.width = BAR_WIDTH + 'px';
+            bar.style.height = '64px';
+            bar.style.display = 'flex';
+            bar.style.alignItems = 'center';
+            bar.style.justifyContent = 'flex-end';
+            bar.style.zIndex = '2147483647';
 
             const btnMin = document.createElement('button');
             btnMin.className = 'nlm-wco-btn nlm-min';
@@ -285,11 +300,13 @@ class MainForm : Form {
             bar.appendChild(btnMin);
             bar.appendChild(btnMax);
             bar.appendChild(btnClose);
-            document.body.appendChild(bar);
+            host.appendChild(bar);
+        } else if (bar.parentElement !== host) {
+            host.appendChild(bar);
         }
 
         updateTheme();
-        reserveTopRightSpace();
+        try { reserveTopRightSpace(); } catch (e) {}
     }
 
     function isInteractive(target) {
@@ -418,6 +435,9 @@ class MainForm : Form {
             await core.AddScriptToExecuteOnDocumentCreatedAsync(InjectJs);
 
             core.NavigationCompleted += async (s, e) => {
+                try { await core.ExecuteScriptAsync(InjectJs); } catch {}
+            };
+            core.SourceChanged += async (s, e) => {
                 try { await core.ExecuteScriptAsync(InjectJs); } catch {}
             };
 
