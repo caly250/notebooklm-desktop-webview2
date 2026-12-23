@@ -206,6 +206,18 @@ class MainForm : Form {
                 `  padding-right: ${BAR_WIDTH + 2}px !important;`,
                 '  box-sizing: border-box !important;',
                 '}',
+                // Trigger Google's narrow-header collapse ~115px earlier to account for our window controls
+                '@media (max-width: 820px) {',
+                '  .welcome-page-navbar pro-badge,',
+                '  .lumi-welcome-header-buttons nb-segmented-button-row {',
+                '    display: none !important;',
+                '  }',
+                '}',
+                '@media (max-width: 720px) {',
+                '  .welcome-page-navbar .logo-text {',
+                '    display: none !important;',
+                '  }',
+                '}',
             ].join('\n');
         }
         (document.head || document.documentElement).appendChild(style);
