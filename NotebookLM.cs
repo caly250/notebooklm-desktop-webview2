@@ -203,7 +203,7 @@ class MainForm : Form {
                 '}',
                 // Shift NotebookLM header content row left by the same 110px
                 'page-header > .container {',
-                `  margin-right: ${BAR_WIDTH + 2}px !important;`,
+                `  padding-right: ${BAR_WIDTH + 2}px !important;`,
                 '  box-sizing: border-box !important;',
                 '}',
             ].join('\n');
