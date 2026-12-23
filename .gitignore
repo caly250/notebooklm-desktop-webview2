@@ -1,0 +1,14 @@
+# Privacy & local runtime artifacts
+profile/
+EBWebView/
+__pycache__/
+*.pyc
+*.lnk
+*.log
+*.exe
+*.dll
+*.ico
+*.png
+bin/
+obj/
+.vs/

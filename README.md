@@ -1,0 +1,55 @@
+# NotebookLM Desktop (WebView2)
+
+An ultra-lightweight (~85 KB EXE), native Windows frameless desktop wrapper for **Google NotebookLM** built with C# WinForms + Microsoft Edge WebView2.
+
+> Unofficial community tool. Not affiliated with or endorsed by Google.
+
+## Why?
+
+- **Edge / Chrome PWA** adds a forced dark title bar (`theme_color`) on NotebookLM and doesn't ship `window-controls-overlay` (WCO).
+- **F11 fullscreen** hides the title bar, but also hides the Windows taskbar / Dock.
+- **Electron wrappers** (like [`GyaneshSamanta/NotebookLM-for-Windows`](https://github.com/GyaneshSamanta/NotebookLM-for-Windows)) ship a full Chromium bundle (~100–200+ MB).
+
+This project uses the **system WebView2 Runtime** directly with a ~85 KB native `.exe` host — zero Electron, zero Python runtime at launch.
+
+## Features
+
+- **Frameless native window** (`WM_NCCALCSIZE` + `WS_THICKFRAME`) with the extra title bar removed
+- **Windows 11 Snap Layouts** preserved (drag to top edge, `Win + Z`, Aero Snap, rounded corners, shadow)
+- **Taskbar / Dock stays visible** on maximize (`WorkingArea`)
+- **Trusted-Types-safe window controls** (`—`, `□`, `×`) injected via pure DOM / SVG (zero `innerHTML`)
+- **Drag blank space in the top bar** to move the window (native Win32 `WM_NCLBUTTONDOWN`), double-click blank space to maximize/restore
+- **Per-Monitor DPI Awareness v2** for sharp rendering on HiDPI displays (125% / 150% / 200%)
+- **Persistent login** stored locally under `./profile` (gitignored)
+- **Standalone app identity** (`SetCurrentProcessExplicitAppUserModelID`) so the taskbar / Dock displays the EXE's own icon
+
+## Build
+
+Requires Windows 10/11, the built-in .NET Framework 4.x `csc.exe`, and the Microsoft Edge WebView2 Runtime.
+
+1. Place the following x64 files next to `NotebookLM.cs` (from NuGet package `Microsoft.Web.WebView2`):
+   - `Microsoft.Web.WebView2.Core.dll`
+   - `Microsoft.Web.WebView2.WinForms.dll`
+   - `WebView2Loader.dll`
+2. Optionally place your own `notebooklm.ico` next to `NotebookLM.cs` so it gets embedded into `NotebookLM.exe`.
+3. Run:
+   ```powershell
+   .\build.ps1 -CreateDesktopShortcut
+   ```
+
+## 中文简介
+
+一个超轻量的 Windows 原生无边框 NotebookLM 桌面壳（C# + 系统自带 Edge WebView2，编译后 EXE 仅约 85 KB，无需 Electron 或 Python 运行时）。
+
+- 去掉 Edge PWA 讨厌的黑色顶栏，同时保留底部任务栏 / Dock 栏；
+- 使用纯 DOM / SVG（无 `innerHTML`，兼容 Google Trusted Types CSP）将最小化 / 最大化 / 关闭按钮融入顶栏右侧；
+- 支持拖动顶栏空白处移动窗口、双击最大化/还原；
+- 保留 Windows 11 原生顶部悬停分屏布局（Snap Layouts）、圆角阴影与 `Win + Z`；
+- 开启 Per-Monitor DPI Awareness v2，高分屏渲染清晰锐利；
+- 登录态保存在本地 `./profile` 目录（已被 `.gitignore` 排除，不会上传）。
+
+> 注意：仓库不包含任何个人登录数据、缓存或第三方品牌图标文件。
+
+## License
+
+Licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. See [LICENSE](LICENSE).
