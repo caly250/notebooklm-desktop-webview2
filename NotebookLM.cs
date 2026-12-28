@@ -5,6 +5,7 @@ using System.Drawing;
 using System.IO;
 using System.Media;
 using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -475,7 +476,7 @@ class MainForm : Form {
     private readonly string iconPath;
     private readonly DebugLog log = new DebugLog();
     private readonly TtsManager tts;
-    private HttpListener debugListener;
+    private TcpListener debugListener;
     private volatile bool debugRunning;
     private volatile string currentUrl = "";
     private volatile string lastMatchedSelector = "";
@@ -1039,8 +1040,7 @@ class MainForm : Form {
 
     private void StartDebugServer() {
         try {
-            debugListener = new HttpListener();
-            debugListener.Prefixes.Add("http://127.0.0.1:" + tts.DebugPort + "/");
+            debugListener = new TcpListener(IPAddress.Loopback, tts.DebugPort);
             debugListener.Start();
             debugRunning = true;
             log.Add("[debug] listening on http://127.0.0.1:" + tts.DebugPort + "/");
@@ -1053,15 +1053,13 @@ class MainForm : Form {
     private void StopDebugServer() {
         debugRunning = false;
         try { if (debugListener != null) debugListener.Stop(); } catch {}
-        try { if (debugListener != null) debugListener.Close(); } catch {}
     }
 
     private void DebugLoop() {
-        while (debugRunning && debugListener != null && debugListener.IsListening) {
-            HttpListenerContext ctx = null;
+        while (debugRunning && debugListener != null) {
             try {
-                ctx = debugListener.GetContext();
-                HandleDebugRequest(ctx);
+                TcpClient client = debugListener.AcceptTcpClient();
+                Task.Run(() => HandleDebugClient(client));
             } catch {
                 if (!debugRunning) break;
             }
@@ -1092,69 +1090,113 @@ class MainForm : Form {
         return result;
     }
 
-    private void SendDebugJson(HttpListenerResponse resp, int status, string json) {
-        byte[] buf = Encoding.UTF8.GetBytes(json ?? "{}");
-        resp.StatusCode = status;
-        resp.ContentType = "application/json; charset=utf-8";
-        resp.ContentLength64 = buf.Length;
-        resp.OutputStream.Write(buf, 0, buf.Length);
-        resp.OutputStream.Close();
+    private void SendDebugJson(NetworkStream ns, int status, string reason, string json) {
+        byte[] body = Encoding.UTF8.GetBytes(json ?? "{}");
+        string header = "HTTP/1.1 " + status + " " + reason + "\r\n"
+                      + "Content-Type: application/json; charset=utf-8\r\n"
+                      + "Content-Length: " + body.Length + "\r\n"
+                      + "Connection: close\r\n\r\n";
+        byte[] hdrBytes = Encoding.ASCII.GetBytes(header);
+        ns.Write(hdrBytes, 0, hdrBytes.Length);
+        ns.Write(body, 0, body.Length);
+        ns.Flush();
     }
 
-    private void HandleDebugRequest(HttpListenerContext ctx) {
-        string path = ctx.Request.Url.AbsolutePath;
-        if (path == "/debug/status") {
-            string health = tts.GetHealthJson(600);
-            string[] logs = log.Snapshot();
-            var sb = new StringBuilder();
-            sb.Append("{");
-            sb.Append("\"url\":\"").Append(JsonUtil.Escape(currentUrl)).Append("\",");
-            sb.Append("\"ttsPort\":").Append(tts.Port).Append(",");
-            sb.Append("\"debugPort\":").Append(tts.DebugPort).Append(",");
-            sb.Append("\"ttsServerPid\":").Append(tts.ServerPid).Append(",");
-            sb.Append("\"ttsSpeaking\":").Append(tts.IsSpeaking ? "true" : "false").Append(",");
-            sb.Append("\"lastMatchedSelector\":\"").Append(JsonUtil.Escape(lastMatchedSelector)).Append("\",");
-            sb.Append("\"lastSpoken\":\"").Append(JsonUtil.Escape(tts.LastSpoken)).Append("\",");
-            sb.Append("\"ttsHealth\":").Append(health).Append(",");
-            sb.Append("\"logs\":[");
-            for (int i = 0; i < logs.Length; i++) {
-                if (i > 0) sb.Append(",");
-                sb.Append("\"").Append(JsonUtil.Escape(logs[i])).Append("\"");
+    private void HandleDebugClient(TcpClient client) {
+        try {
+            using (client)
+            using (NetworkStream ns = client.GetStream()) {
+                client.ReceiveTimeout = 3000;
+                client.SendTimeout = 3000;
+
+                var headerBuf = new List<byte>();
+                byte[] one = new byte[1];
+                int matched = 0;
+                while (headerBuf.Count < 8192) {
+                    int n = ns.Read(one, 0, 1);
+                    if (n <= 0) return;
+                    byte b = one[0];
+                    headerBuf.Add(b);
+                    if ((matched == 0 || matched == 2) && b == '\r') matched++;
+                    else if ((matched == 1 || matched == 3) && b == '\n') matched++;
+                    else matched = (b == '\r') ? 1 : 0;
+                    if (matched == 4) break;
+                }
+                string hdrText = Encoding.ASCII.GetString(headerBuf.ToArray());
+                string[] lines = hdrText.Split(new[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries);
+                if (lines.Length == 0) return;
+                string[] reqParts = lines[0].Split(' ');
+                if (reqParts.Length < 2) return;
+                string method = reqParts[0].ToUpperInvariant();
+                string path = reqParts[1].Split('?')[0];
+
+                int contentLength = 0;
+                foreach (string line in lines) {
+                    if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)) {
+                        int.TryParse(line.Substring(15).Trim(), out contentLength);
+                    }
+                }
+                string body = "";
+                if (contentLength > 0 && contentLength < 65536) {
+                    byte[] bodyBytes = new byte[contentLength];
+                    int readTotal = 0;
+                    while (readTotal < contentLength) {
+                        int n = ns.Read(bodyBytes, readTotal, contentLength - readTotal);
+                        if (n <= 0) break;
+                        readTotal += n;
+                    }
+                    body = Encoding.UTF8.GetString(bodyBytes, 0, readTotal);
+                }
+
+                if (path == "/debug/status") {
+                    string health = tts.GetHealthJson(600);
+                    string[] logs = log.Snapshot();
+                    var sb = new StringBuilder();
+                    sb.Append("{");
+                    sb.Append("\"url\":\"").Append(JsonUtil.Escape(currentUrl)).Append("\",");
+                    sb.Append("\"ttsPort\":").Append(tts.Port).Append(",");
+                    sb.Append("\"debugPort\":").Append(tts.DebugPort).Append(",");
+                    sb.Append("\"ttsServerPid\":").Append(tts.ServerPid).Append(",");
+                    sb.Append("\"ttsSpeaking\":").Append(tts.IsSpeaking ? "true" : "false").Append(",");
+                    sb.Append("\"lastMatchedSelector\":\"").Append(JsonUtil.Escape(lastMatchedSelector)).Append("\",");
+                    sb.Append("\"lastSpoken\":\"").Append(JsonUtil.Escape(tts.LastSpoken)).Append("\",");
+                    sb.Append("\"ttsHealth\":").Append(health).Append(",");
+                    sb.Append("\"logs\":[");
+                    for (int i = 0; i < logs.Length; i++) {
+                        if (i > 0) sb.Append(",");
+                        sb.Append("\"").Append(JsonUtil.Escape(logs[i])).Append("\"");
+                    }
+                    sb.Append("]}");
+                    SendDebugJson(ns, 200, "OK", sb.ToString());
+                    return;
+                }
+
+                if (path == "/debug/replies") {
+                    string raw = EvalJsSync("window.__nlmDebugReplies ? window.__nlmDebugReplies() : JSON.stringify({error:'watcher_missing'})", 3000);
+                    string outJson = raw ?? "{}";
+                    if (outJson.StartsWith("\"") && outJson.EndsWith("\"")) {
+                        outJson = Regex.Unescape(outJson.Substring(1, outJson.Length - 2));
+                    }
+                    SendDebugJson(ns, 200, "OK", outJson);
+                    return;
+                }
+
+                if (path == "/debug/tts_stop" && method == "POST") {
+                    tts.Stop();
+                    log.Add("[debug] tts_stop requested");
+                    SendDebugJson(ns, 200, "OK", "{\"ok\":true}");
+                    return;
+                }
+
+                if (path == "/debug/tts_speak" && method == "POST") {
+                    tts.Speak(body);
+                    SendDebugJson(ns, 200, "OK", "{\"ok\":true,\"len\":" + body.Length + "}");
+                    return;
+                }
+
+                SendDebugJson(ns, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\",\"endpoints\":[\"/debug/status\",\"/debug/replies\",\"/debug/tts_speak\",\"/debug/tts_stop\"]}");
             }
-            sb.Append("]}");
-            SendDebugJson(ctx.Response, 200, sb.ToString());
-            return;
-        }
-
-        if (path == "/debug/replies") {
-            string raw = EvalJsSync("window.__nlmDebugReplies ? window.__nlmDebugReplies() : JSON.stringify({error:'watcher_missing'})", 3000);
-            // ExecuteScriptAsync double-encodes string returns; unwrap if quoted
-            string outJson = raw ?? "{}";
-            if (outJson.StartsWith("\"") && outJson.EndsWith("\"")) {
-                outJson = Regex.Unescape(outJson.Substring(1, outJson.Length - 2));
-            }
-            SendDebugJson(ctx.Response, 200, outJson);
-            return;
-        }
-
-        if (path == "/debug/tts_stop" && ctx.Request.HttpMethod == "POST") {
-            tts.Stop();
-            log.Add("[debug] tts_stop requested");
-            SendDebugJson(ctx.Response, 200, "{\"ok\":true}");
-            return;
-        }
-
-        if (path == "/debug/tts_speak" && ctx.Request.HttpMethod == "POST") {
-            string body = "";
-            using (var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8)) {
-                body = sr.ReadToEnd();
-            }
-            tts.Speak(body);
-            SendDebugJson(ctx.Response, 200, "{\"ok\":true,\"len\":" + body.Length + "}");
-            return;
-        }
-
-        SendDebugJson(ctx.Response, 404, "{\"ok\":false,\"error\":\"not_found\",\"endpoints\":[\"/debug/status\",\"/debug/replies\",\"/debug/tts_speak\",\"/debug/tts_stop\"]}");
+        } catch {}
     }
 
     private void SetSpeakingUi(bool speaking) {
