@@ -19,6 +19,7 @@ tts/python/
 tts/models/
 tts/config.json
 tts/ref.*
+tts/ref_*
 *.onnx
 *.tar.bz2
 *.wav

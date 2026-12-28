@@ -122,11 +122,17 @@ class DebugLog {
 class TtsManager : IDisposable {
     private readonly string ttsDir;
     private readonly string serverScript;
+    private readonly string gsvRsExe;
     private readonly Action<bool> onSpeakingChanged;
     private readonly DebugLog log;
     private readonly int port;
     private readonly int debugPort;
     private readonly string pythonExe;
+    private readonly string engine;
+    private readonly string modelDir;
+    private readonly string refWav;
+    private readonly string refText;
+    private readonly string refLang;
     private readonly object syncLock = new object();
 
     private Process serverProc;
@@ -153,11 +159,17 @@ class TtsManager : IDisposable {
     public TtsManager(string appDir, Action<bool> onSpeakingChanged, DebugLog log) {
         this.ttsDir = Path.Combine(appDir, "tts");
         this.serverScript = Path.Combine(ttsDir, "zipvoice_server.py");
+        this.gsvRsExe = Path.Combine(ttsDir, "gsv_http_server.exe");
         this.onSpeakingChanged = onSpeakingChanged;
         this.log = log;
         this.port = 18765;
         this.debugPort = 18766;
         this.pythonExe = "";
+        this.engine = "";
+        this.modelDir = Path.Combine(ttsDir, @"models\V2Pro-mobile");
+        this.refWav = "";
+        this.refText = "";
+        this.refLang = "auto";
 
         string cfgPath = Path.Combine(ttsDir, "config.json");
         if (File.Exists(cfgPath)) {
@@ -178,9 +190,28 @@ class TtsManager : IDisposable {
                     }
                 }
                 Match mpy = Regex.Match(json, @"""python_exe""\s*:\s*""([^""]+)""");
-                if (mpy.Success) {
-                    this.pythonExe = mpy.Groups[1].Value.Replace(@"\\", @"\");
+                if (mpy.Success) this.pythonExe = mpy.Groups[1].Value.Replace(@"\\", @"\");
+
+                Match meng = Regex.Match(json, @"""engine""\s*:\s*""([^""]+)""");
+                if (meng.Success) this.engine = meng.Groups[1].Value.Trim();
+
+                Match mmod = Regex.Match(json, @"""model_dir""\s*:\s*""([^""]+)""");
+                if (mmod.Success) {
+                    string val = mmod.Groups[1].Value.Replace(@"\\", @"\");
+                    this.modelDir = Path.IsPathRooted(val) ? val : Path.GetFullPath(Path.Combine(ttsDir, val));
                 }
+
+                Match mref = Regex.Match(json, @"""ref_wav""\s*:\s*""([^""]+)""");
+                if (mref.Success) {
+                    string val = mref.Groups[1].Value.Replace(@"\\", @"\");
+                    this.refWav = Path.IsPathRooted(val) ? val : Path.GetFullPath(Path.Combine(ttsDir, val));
+                }
+
+                Match mtxt = Regex.Match(json, @"""ref_text""\s*:\s*""([^""]*)""");
+                if (mtxt.Success) this.refText = mtxt.Groups[1].Value;
+
+                Match mlang = Regex.Match(json, @"""ref_lang""\s*:\s*""([^""]+)""");
+                if (mlang.Success) this.refLang = mlang.Groups[1].Value.Trim();
             } catch (Exception ex) {
                 log.Add("[tts] config parse error: " + ex.Message);
             }
@@ -224,8 +255,11 @@ class TtsManager : IDisposable {
     }
 
     public void EnsureServerStarted() {
-        if (!File.Exists(serverScript)) {
-            log.Add("[tts] server script missing: " + serverScript);
+        bool useGsvRs = File.Exists(gsvRsExe)
+            && (string.Equals(engine, "gsv_rs", StringComparison.OrdinalIgnoreCase) || Directory.Exists(modelDir));
+
+        if (!useGsvRs && !File.Exists(serverScript)) {
+            log.Add("[tts] no TTS backend found (missing gsv_http_server.exe and zipvoice_server.py)");
             return;
         }
         lock (syncLock) {
@@ -236,6 +270,35 @@ class TtsManager : IDisposable {
                 serverProc = null;
             }
             if (IsServerReachable(400)) return;
+
+            if (useGsvRs) {
+                if (string.IsNullOrEmpty(refWav) || !File.Exists(refWav)) {
+                    log.Add("[tts] gsv_rs ref_wav missing: " + refWav);
+                    return;
+                }
+                try {
+                    string args = "--model-path \"" + modelDir
+                        + "\" --ref-audio \"" + refWav
+                        + "\" --ref-text \"" + refText.Replace("\"", "\\\"")
+                        + "\" --ref-lang " + (string.IsNullOrEmpty(refLang) ? "auto" : refLang)
+                        + " --port " + port;
+                    var psi = new ProcessStartInfo {
+                        FileName = gsvRsExe,
+                        Arguments = args,
+                        WorkingDirectory = ttsDir,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        WindowStyle = ProcessWindowStyle.Hidden,
+                        RedirectStandardOutput = false,
+                        RedirectStandardError = false
+                    };
+                    serverProc = Process.Start(psi);
+                    log.Add("[tts] started gsv_rs pid=" + (serverProc != null ? serverProc.Id : 0) + " port=" + port);
+                } catch (Exception ex) {
+                    log.Add("[tts] failed to start gsv_rs: " + ex.Message);
+                }
+                return;
+            }
 
             string py = ResolvePythonExe();
             if (string.IsNullOrEmpty(py)) {
@@ -255,9 +318,9 @@ class TtsManager : IDisposable {
                     RedirectStandardError = false
                 };
                 serverProc = Process.Start(psi);
-                log.Add("[tts] started sidecar pid=" + (serverProc != null ? serverProc.Id : 0) + " port=" + port);
+                log.Add("[tts] started zipvoice pid=" + (serverProc != null ? serverProc.Id : 0) + " port=" + port);
             } catch (Exception ex) {
-                log.Add("[tts] failed to start sidecar: " + ex.Message);
+                log.Add("[tts] failed to start zipvoice: " + ex.Message);
             }
         }
     }
@@ -351,37 +414,50 @@ class TtsManager : IDisposable {
         Task.Run(() => {
             bool notified = false;
             try {
-                if (!WaitUntilReady(25000, cts.Token)) {
+                if (!WaitUntilReady(60000, cts.Token)) {
                     log.Add("[tts] server not ready in time");
                     return;
                 }
 
-                foreach (string chunk in chunks) {
-                    if (cts.Token.IsCancellationRequested) break;
-                    byte[] wavBytes = RequestTtsWav(chunk, cts.Token);
-                    if (wavBytes == null || wavBytes.Length <= 44 || cts.Token.IsCancellationRequested) continue;
+                // 1-ahead pre-fetch pipeline: synthesize chunk i+1 while playing chunk i
+                Task<byte[]> currentTask = Task.Run(() => RequestTtsWav(chunks[0], cts.Token));
+                for (int i = 0; i < chunks.Count; i++) {
+                    if (cts.Token.IsCancellationRequested || myGen != speakGeneration) break;
 
-                    if (!notified) {
-                        notified = true;
-                        IsSpeaking = true;
-                        NotifySpeaking(true);
+                    byte[] wavBytes = null;
+                    try { wavBytes = currentTask.Result; } catch {}
+
+                    Task<byte[]> nextTask = null;
+                    if (i + 1 < chunks.Count && !cts.Token.IsCancellationRequested && myGen == speakGeneration) {
+                        string nextChunk = chunks[i + 1];
+                        nextTask = Task.Run(() => RequestTtsWav(nextChunk, cts.Token));
                     }
 
-                    using (var ms = new MemoryStream(wavBytes))
-                    using (var player = new SoundPlayer(ms)) {
-                        lock (syncLock) {
-                            if (cts.Token.IsCancellationRequested || myGen != speakGeneration) break;
-                            activePlayer = player;
+                    if (wavBytes != null && wavBytes.Length > 44 && !cts.Token.IsCancellationRequested && myGen == speakGeneration) {
+                        if (!notified) {
+                            notified = true;
+                            IsSpeaking = true;
+                            NotifySpeaking(true);
                         }
-                        try {
-                            player.PlaySync();
-                        } catch (Exception ex) {
-                            log.Add("[tts] play error: " + ex.Message);
-                        }
-                        lock (syncLock) {
-                            if (activePlayer == player) activePlayer = null;
+
+                        using (var ms = new MemoryStream(wavBytes))
+                        using (var player = new SoundPlayer(ms)) {
+                            lock (syncLock) {
+                                if (cts.Token.IsCancellationRequested || myGen != speakGeneration) break;
+                                activePlayer = player;
+                            }
+                            try {
+                                player.PlaySync();
+                            } catch (Exception ex) {
+                                log.Add("[tts] play error: " + ex.Message);
+                            }
+                            lock (syncLock) {
+                                if (activePlayer == player) activePlayer = null;
+                            }
                         }
                     }
+
+                    currentTask = nextTask;
                 }
             } catch (Exception ex) {
                 log.Add("[tts] worker error: " + ex.Message);

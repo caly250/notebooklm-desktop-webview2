@@ -39,9 +39,28 @@ Requires Windows 10/11, the built-in .NET Framework 4.x `csc.exe`, and the Micro
    .\build.ps1 -CreateDesktopShortcut
    ```
 
-## Optional: Local ZipVoice Auto-Read (CPU, Offline)
+## Optional: Local Auto-Read TTS (Rust `gpt-sovits-onnx-rs` or Python ZipVoice)
 
-Model weights (~218 MB total) are **not** committed to git. Run the setup script once on any Windows PC (requires Python 3.9+):
+Model weights are **not** committed to git. Two local CPU backends are supported with automatic 1-ahead pre-fetch pipelining:
+
+### Option A: Rust `gpt-sovits-onnx-rs` (`V2Pro-mobile`, recommended for anime voice cloning)
+- Build [`tts/gsv_http_server.rs`](tts/gsv_http_server.rs) inside [`bailu-dev/gpt-sovits-onnx-rs`](https://github.com/bailu-dev/gpt-sovits-onnx-rs) and place `gsv_http_server.exe` + `onnxruntime*.dll` under `tts/`.
+- Download `V2Pro-mobile` from HuggingFace `mikv39/gpt-sovits-onnx-custom` into `tts/models/V2Pro-mobile`.
+- Configure `tts/config.json` (gitignored):
+  ```json
+  {
+    "engine": "gsv_rs",
+    "model_dir": "models/V2Pro-mobile",
+    "ref_wav": "ref.wav",
+    "ref_text": "exact transcript of ref.wav",
+    "ref_lang": "auto",
+    "port": 18765,
+    "debug_port": 18766
+  }
+  ```
+
+### Option B: Python ZipVoice (Fallback)
+Run the setup script once on any Windows PC (requires Python 3.9+):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tts\setup_zipvoice.ps1
