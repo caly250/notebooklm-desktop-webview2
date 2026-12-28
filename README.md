@@ -21,6 +21,7 @@ This project uses the **system WebView2 Runtime** directly with a ~85 KB native 
 - **Local ZipVoice Auto-Read (Optional)** — speaker toggle button in the top bar automatically watches new NotebookLM chat replies and reads them aloud sentence-by-sentence via a local CPU `sherpa-onnx` ZipVoice sidecar
 - **Drag blank space in the top bar** to move the window (native Win32 `WM_NCLBUTTONDOWN`), double-click blank space to maximize/restore
 - **Per-Monitor DPI Awareness v2** for sharp rendering on HiDPI displays (125% / 150% / 200%)
+- **Built-in localhost debug port (`127.0.0.1:18766`)** for inspecting live app state, TTS logs, and DOM reply selectors (`/debug/status`, `/debug/replies`, `/debug/tts_speak`, `/debug/tts_stop`)
 - **Persistent login** stored locally under `./profile` (gitignored)
 - **Standalone app identity** (`SetCurrentProcessExplicitAppUserModelID`) so the taskbar / Dock displays the EXE's own icon
 

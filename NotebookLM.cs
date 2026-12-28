@@ -77,12 +77,54 @@ static class NativeMethods {
     }
 }
 
+static class JsonUtil {
+    public static string Escape(string s) {
+        if (s == null) return "";
+        var sb = new StringBuilder(s.Length + 16);
+        foreach (char c in s) {
+            switch (c) {
+                case '\\': sb.Append(@"\\"); break;
+                case '"': sb.Append("\\\""); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\t': sb.Append("\\t"); break;
+                default:
+                    if (c < 0x20) sb.AppendFormat(@"\u{0:x4}", (int)c);
+                    else sb.Append(c);
+                    break;
+            }
+        }
+        return sb.ToString();
+    }
+}
+
+class DebugLog {
+    private readonly object sync = new object();
+    private readonly Queue<string> entries = new Queue<string>();
+    private const int MaxEntries = 80;
+
+    public void Add(string msg) {
+        string line = DateTime.Now.ToString("HH:mm:ss.fff") + " " + (msg ?? "");
+        lock (sync) {
+            entries.Enqueue(line);
+            while (entries.Count > MaxEntries) entries.Dequeue();
+        }
+    }
+
+    public string[] Snapshot() {
+        lock (sync) {
+            return entries.ToArray();
+        }
+    }
+}
+
 class TtsManager : IDisposable {
-    private readonly string appDir;
     private readonly string ttsDir;
     private readonly string serverScript;
     private readonly Action<bool> onSpeakingChanged;
+    private readonly DebugLog log;
     private readonly int port;
+    private readonly int debugPort;
     private readonly string pythonExe;
     private readonly object syncLock = new object();
 
@@ -90,13 +132,30 @@ class TtsManager : IDisposable {
     private CancellationTokenSource speakCts;
     private SoundPlayer activePlayer;
     private int speakGeneration;
+    public volatile bool IsSpeaking;
+    public string LastSpoken = "";
 
-    public TtsManager(string appDir, Action<bool> onSpeakingChanged) {
-        this.appDir = appDir;
+    public int Port { get { return port; } }
+    public int DebugPort { get { return debugPort; } }
+    public int ServerPid {
+        get {
+            lock (syncLock) {
+                try {
+                    return (serverProc != null && !serverProc.HasExited) ? serverProc.Id : 0;
+                } catch {
+                    return 0;
+                }
+            }
+        }
+    }
+
+    public TtsManager(string appDir, Action<bool> onSpeakingChanged, DebugLog log) {
         this.ttsDir = Path.Combine(appDir, "tts");
         this.serverScript = Path.Combine(ttsDir, "zipvoice_server.py");
         this.onSpeakingChanged = onSpeakingChanged;
+        this.log = log;
         this.port = 18765;
+        this.debugPort = 18766;
         this.pythonExe = "";
 
         string cfgPath = Path.Combine(ttsDir, "config.json");
@@ -110,11 +169,20 @@ class TtsManager : IDisposable {
                         this.port = parsed;
                     }
                 }
+                Match md = Regex.Match(json, @"""debug_port""\s*:\s*(\d+)");
+                if (md.Success) {
+                    int parsed;
+                    if (int.TryParse(md.Groups[1].Value, out parsed) && parsed > 0 && parsed < 65536) {
+                        this.debugPort = parsed;
+                    }
+                }
                 Match mpy = Regex.Match(json, @"""python_exe""\s*:\s*""([^""]+)""");
                 if (mpy.Success) {
                     this.pythonExe = mpy.Groups[1].Value.Replace(@"\\", @"\");
                 }
-            } catch {}
+            } catch (Exception ex) {
+                log.Add("[tts] config parse error: " + ex.Message);
+            }
         }
     }
 
@@ -140,8 +208,25 @@ class TtsManager : IDisposable {
         return null;
     }
 
+    public string GetHealthJson(int timeoutMs) {
+        try {
+            var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/health");
+            req.Method = "GET";
+            req.Timeout = timeoutMs;
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) {
+                return sr.ReadToEnd();
+            }
+        } catch (Exception ex) {
+            return "{\"ok\":false,\"ready\":false,\"error\":\"" + JsonUtil.Escape(ex.Message) + "\"}";
+        }
+    }
+
     public void EnsureServerStarted() {
-        if (!File.Exists(serverScript)) return;
+        if (!File.Exists(serverScript)) {
+            log.Add("[tts] server script missing: " + serverScript);
+            return;
+        }
         lock (syncLock) {
             if (serverProc != null) {
                 try {
@@ -152,7 +237,10 @@ class TtsManager : IDisposable {
             if (IsServerReachable(400)) return;
 
             string py = ResolvePythonExe();
-            if (string.IsNullOrEmpty(py)) return;
+            if (string.IsNullOrEmpty(py)) {
+                log.Add("[tts] python.exe not found");
+                return;
+            }
 
             try {
                 var psi = new ProcessStartInfo {
@@ -166,7 +254,10 @@ class TtsManager : IDisposable {
                     RedirectStandardError = false
                 };
                 serverProc = Process.Start(psi);
-            } catch {}
+                log.Add("[tts] started sidecar pid=" + (serverProc != null ? serverProc.Id : 0) + " port=" + port);
+            } catch (Exception ex) {
+                log.Add("[tts] failed to start sidecar: " + ex.Message);
+            }
         }
     }
 
@@ -187,17 +278,13 @@ class TtsManager : IDisposable {
         int waited = 0;
         while (waited < maxWaitMs && !token.IsCancellationRequested) {
             try {
-                var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/health");
-                req.Method = "GET";
-                req.Timeout = 1000;
-                using (var resp = (HttpWebResponse)req.GetResponse())
-                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) {
-                    string body = sr.ReadToEnd();
-                    if (body.Contains("\"ready\": true") || body.Contains("\"ready\":true")) {
-                        return true;
-                    }
-                    if (body.Contains("\"error\": \"") || body.Contains("\"error\":\"")) {
-                        return false;
+                string body = GetHealthJson(1000);
+                if (body.Contains("\"ready\": true") || body.Contains("\"ready\":true")) {
+                    return true;
+                }
+                if (body.Contains("\"error\": \"") || body.Contains("\"error\":\"")) {
+                    if (!body.Contains("\"error\": null") && !body.Contains("\"error\":null")) {
+                        log.Add("[tts] health error: " + body);
                     }
                 }
             } catch {}
@@ -219,6 +306,7 @@ class TtsManager : IDisposable {
         }
         try { if (oldCts != null) oldCts.Cancel(); } catch {}
         try { if (oldPlayer != null) oldPlayer.Stop(); } catch {}
+        IsSpeaking = false;
         NotifySpeaking(false);
     }
 
@@ -228,6 +316,9 @@ class TtsManager : IDisposable {
 
         List<string> chunks = SplitSentences(text);
         if (chunks.Count == 0) return;
+
+        LastSpoken = text.Length > 200 ? text.Substring(0, 200) : text;
+        log.Add("[tts] speak chunks=" + chunks.Count + " preview=" + LastSpoken.Substring(0, Math.Min(60, LastSpoken.Length)));
 
         CancellationTokenSource cts = new CancellationTokenSource();
         CancellationTokenSource prevCts = null;
@@ -247,7 +338,10 @@ class TtsManager : IDisposable {
         Task.Run(() => {
             bool notified = false;
             try {
-                if (!WaitUntilReady(20000, cts.Token)) return;
+                if (!WaitUntilReady(25000, cts.Token)) {
+                    log.Add("[tts] server not ready in time");
+                    return;
+                }
 
                 foreach (string chunk in chunks) {
                     if (cts.Token.IsCancellationRequested) break;
@@ -256,6 +350,7 @@ class TtsManager : IDisposable {
 
                     if (!notified) {
                         notified = true;
+                        IsSpeaking = true;
                         NotifySpeaking(true);
                     }
 
@@ -267,13 +362,17 @@ class TtsManager : IDisposable {
                         }
                         try {
                             player.PlaySync();
-                        } catch {}
+                        } catch (Exception ex) {
+                            log.Add("[tts] play error: " + ex.Message);
+                        }
                         lock (syncLock) {
                             if (activePlayer == player) activePlayer = null;
                         }
                     }
                 }
-            } catch {} finally {
+            } catch (Exception ex) {
+                log.Add("[tts] worker error: " + ex.Message);
+            } finally {
                 bool shouldReset = false;
                 lock (syncLock) {
                     if (myGen == speakGeneration) {
@@ -281,7 +380,10 @@ class TtsManager : IDisposable {
                         shouldReset = true;
                     }
                 }
-                if (shouldReset) NotifySpeaking(false);
+                if (shouldReset) {
+                    IsSpeaking = false;
+                    NotifySpeaking(false);
+                }
                 cts.Dispose();
             }
         });
@@ -296,7 +398,7 @@ class TtsManager : IDisposable {
     private byte[] RequestTtsWav(string text, CancellationToken token) {
         if (token.IsCancellationRequested) return null;
         try {
-            string payload = "{\"text\":\"" + JsonEscape(text) + "\"}";
+            string payload = "{\"text\":\"" + JsonUtil.Escape(text) + "\"}";
             byte[] body = Encoding.UTF8.GetBytes(payload);
             var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/tts");
             req.Method = "POST";
@@ -316,40 +418,20 @@ class TtsManager : IDisposable {
                     if (token.IsCancellationRequested) return null;
                     ms.Write(buf, 0, read);
                 }
+                log.Add("[tts] synth ok bytes=" + ms.Length + " text=" + text.Substring(0, Math.Min(30, text.Length)));
                 return ms.ToArray();
             }
-        } catch {
+        } catch (Exception ex) {
+            log.Add("[tts] synth fail: " + ex.Message);
             return null;
         }
-    }
-
-    private static string JsonEscape(string s) {
-        var sb = new StringBuilder(s.Length + 16);
-        foreach (char c in s) {
-            switch (c) {
-                case '\\': sb.Append(@"\\"); break;
-                case '"': sb.Append("\\\""); break;
-                case '\r': sb.Append("\\r"); break;
-                case '\n': sb.Append("\\n"); break;
-                case '\t': sb.Append("\\t"); break;
-                default:
-                    if (c < 0x20) sb.AppendFormat(@"\u{0:x4}", (int)c);
-                    else sb.Append(c);
-                    break;
-            }
-        }
-        return sb.ToString();
     }
 
     private static List<string> SplitSentences(string text) {
         var result = new List<string>();
         string cleaned = Regex.Replace(text ?? "", @"\s+", " ").Trim();
         if (cleaned.Length == 0) return result;
-
-        // Limit maximum read length to avoid excessively long monologue queues
-        if (cleaned.Length > 2000) {
-            cleaned = cleaned.Substring(0, 2000);
-        }
+        if (cleaned.Length > 2000) cleaned = cleaned.Substring(0, 2000);
 
         string[] parts = Regex.Split(cleaned, @"(?<=[。！？!?；;\n])");
         var current = new StringBuilder();
@@ -391,7 +473,12 @@ class MainForm : Form {
     private readonly WebView2 webView;
     private readonly string profileDir;
     private readonly string iconPath;
+    private readonly DebugLog log = new DebugLog();
     private readonly TtsManager tts;
+    private HttpListener debugListener;
+    private volatile bool debugRunning;
+    private volatile string currentUrl = "";
+    private volatile string lastMatchedSelector = "";
     private const string TargetUrl = "https://notebooklm.google.com/";
     private const int ResizeBorder = 6;
 
@@ -427,6 +514,7 @@ class MainForm : Form {
             btn.setAttribute('aria-label', btn.title);
             syncTtsIcon(btn, enabled);
         }
+        post('dbg:tts_toggle=' + (enabled ? 'on' : 'off'));
         if (!enabled) post('tts_stop');
     }
 
@@ -616,9 +704,7 @@ class MainForm : Form {
     }
 
     function ensureBar() {
-        try {
-            ensureStyle();
-        } catch (e) {}
+        try { ensureStyle(); } catch (e) {}
         const host = document.documentElement || document.body;
         if (!host) return;
 
@@ -707,20 +793,23 @@ class MainForm : Form {
             '.to-user-message-card-content',
             '.to-user-container .message-content'
         ];
-        const seen = new WeakSet();
+        const baseline = new WeakSet();
+        const spokenMap = new WeakMap();
         let lastUrl = location.href;
         let baselineReady = false;
-        let lastSpoken = '';
+        let lastSpokenGlobal = '';
         let pendingEl = null;
         let pendingText = '';
         let stableTimer = null;
 
-        function getReplyNodes() {
+        function getReplyInfo() {
             for (const sel of REPLY_SELECTORS) {
                 const list = document.querySelectorAll(sel);
-                if (list && list.length > 0) return Array.from(list);
+                if (list && list.length > 0) {
+                    return { selector: sel, nodes: Array.from(list) };
+                }
             }
-            return [];
+            return { selector: '', nodes: [] };
         }
 
         function extractCleanText(el) {
@@ -736,51 +825,109 @@ class MainForm : Form {
                 .trim();
         }
 
+        function isStatusPlaceholder(txt) {
+            if (!txt || txt.length < 2) return true;
+            // Filter NotebookLM streaming status lines (scanning text, searching sources, thinking, etc.)
+            if (txt.length <= 45 && /^(正在|思考中|加载中|扫描|搜索|查找|分析|阅读|整理|生成|检索|梳理|总结中|Thinking|Searching|Scanning|Generating|Analyzing|Reading|Loading|Refining|Gathering)/i.test(txt)) {
+                return true;
+            }
+            if (txt.length <= 30 && /(扫描文本|查找来源|搜索来源|思考中|生成中|正在思考|正在生成|正在检索|\.\.\.$|…$)/.test(txt)) {
+                return true;
+            }
+            return false;
+        }
+
         function snapshotBaseline() {
-            for (const node of getReplyNodes()) seen.add(node);
+            const info = getReplyInfo();
+            for (const node of info.nodes) baseline.add(node);
             baselineReady = true;
             pendingEl = null;
             pendingText = '';
             if (stableTimer) { clearTimeout(stableTimer); stableTimer = null; }
+            post('dbg:baseline count=' + info.nodes.length + ' sel=' + info.selector);
         }
+
+        window.__nlmDebugReplies = function () {
+            const info = getReplyInfo();
+            const items = info.nodes.slice(-6).map((n, idx) => {
+                const t = extractCleanText(n);
+                return {
+                    idx: idx,
+                    tag: n.tagName,
+                    cls: String(n.className || '').slice(0, 80),
+                    inBaseline: baseline.has(n),
+                    spokenLen: (spokenMap.get(n) || '').length,
+                    textLen: t.length,
+                    isPlaceholder: isStatusPlaceholder(t),
+                    preview: t.slice(0, 80)
+                };
+            });
+            return JSON.stringify({
+                url: location.href,
+                selector: info.selector,
+                totalNodes: info.nodes.length,
+                ttsEnabled: isTtsEnabled(),
+                baselineReady: baselineReady,
+                recent: items
+            });
+        };
 
         function checkReplies() {
             if (location.href !== lastUrl) {
                 lastUrl = location.href;
                 baselineReady = false;
-                lastSpoken = '';
+                lastSpokenGlobal = '';
                 post('tts_stop');
+                post('dbg:nav url=' + lastUrl);
                 setTimeout(snapshotBaseline, 1200);
                 return;
             }
-            const nodes = getReplyNodes();
+            const info = getReplyInfo();
             if (!baselineReady) {
                 snapshotBaseline();
                 return;
             }
-            if (!isTtsEnabled() || nodes.length === 0) return;
+            if (!isTtsEnabled() || info.nodes.length === 0) return;
 
-            const latest = nodes[nodes.length - 1];
-            if (seen.has(latest)) return;
+            const latest = info.nodes[info.nodes.length - 1];
+            if (baseline.has(latest)) return;
 
             const txt = extractCleanText(latest);
-            if (!txt || txt.length < 2) return;
-            // Skip placeholder loading messages
-            if (/^(正在思考|思考中|Thinking|Generating|Searching)/i.test(txt) && txt.length < 24) return;
+            if (isStatusPlaceholder(txt)) {
+                // Do NOT mark as spoken or baseline! Wait for real text to replace placeholder in the same node.
+                if (pendingEl === latest && stableTimer) {
+                    clearTimeout(stableTimer);
+                    stableTimer = null;
+                }
+                pendingEl = null;
+                pendingText = '';
+                return;
+            }
+
+            const alreadyForEl = spokenMap.get(latest) || '';
+            if (txt === alreadyForEl) return;
 
             if (latest !== pendingEl || txt !== pendingText) {
                 pendingEl = latest;
                 pendingText = txt;
                 if (stableTimer) clearTimeout(stableTimer);
+                post('dbg:streaming len=' + txt.length + ' sel=' + info.selector + ' preview=' + txt.slice(0, 40));
                 stableTimer = setTimeout(() => {
-                    const finalTxt = extractCleanText(pendingEl);
-                    seen.add(pendingEl);
+                    const targetEl = pendingEl;
+                    const finalTxt = extractCleanText(targetEl);
                     pendingEl = null;
                     pendingText = '';
                     stableTimer = null;
-                    if (!isTtsEnabled() || !finalTxt || finalTxt.length < 2) return;
-                    if (finalTxt === lastSpoken) return;
-                    lastSpoken = finalTxt;
+                    if (!targetEl || !isTtsEnabled()) return;
+                    if (isStatusPlaceholder(finalTxt)) {
+                        post('dbg:skip_placeholder text=' + finalTxt.slice(0, 40));
+                        return;
+                    }
+                    const prev = spokenMap.get(targetEl) || '';
+                    if (finalTxt === prev || finalTxt === lastSpokenGlobal) return;
+                    spokenMap.set(targetEl, finalTxt);
+                    lastSpokenGlobal = finalTxt;
+                    post('dbg:trigger len=' + finalTxt.length + ' preview=' + finalTxt.slice(0, 40));
                     post('tts_speak:' + finalTxt);
                 }, 1400);
             }
@@ -857,7 +1004,7 @@ class MainForm : Form {
         iconPath = Path.Combine(appDir, "notebooklm.ico");
         Directory.CreateDirectory(profileDir);
 
-        tts = new TtsManager(appDir, SetSpeakingUi);
+        tts = new TtsManager(appDir, SetSpeakingUi, log);
 
         Text = "NotebookLM";
         FormBorderStyle = FormBorderStyle.None;
@@ -878,21 +1025,145 @@ class MainForm : Form {
         Controls.Add(webView);
 
         Load += async (s, e) => {
-            Task.Run(() => tts.EnsureServerStarted());
+            StartDebugServer();
+            var _ = Task.Run(() => tts.EnsureServerStarted());
             await InitWebViewAsync();
         };
-        FormClosing += (s, e) => tts.Dispose();
+        FormClosing += (s, e) => {
+            StopDebugServer();
+            tts.Dispose();
+        };
         LocationChanged += (s, e) => UpdateWorkingAreaBounds();
         Resize += (s, e) => UpdateWorkingAreaBounds();
+    }
+
+    private void StartDebugServer() {
+        try {
+            debugListener = new HttpListener();
+            debugListener.Prefixes.Add("http://127.0.0.1:" + tts.DebugPort + "/");
+            debugListener.Start();
+            debugRunning = true;
+            log.Add("[debug] listening on http://127.0.0.1:" + tts.DebugPort + "/");
+            Task.Run(() => DebugLoop());
+        } catch (Exception ex) {
+            log.Add("[debug] failed to start: " + ex.Message);
+        }
+    }
+
+    private void StopDebugServer() {
+        debugRunning = false;
+        try { if (debugListener != null) debugListener.Stop(); } catch {}
+        try { if (debugListener != null) debugListener.Close(); } catch {}
+    }
+
+    private void DebugLoop() {
+        while (debugRunning && debugListener != null && debugListener.IsListening) {
+            HttpListenerContext ctx = null;
+            try {
+                ctx = debugListener.GetContext();
+                HandleDebugRequest(ctx);
+            } catch {
+                if (!debugRunning) break;
+            }
+        }
+    }
+
+    private string EvalJsSync(string script, int timeoutMs) {
+        string result = "null";
+        using (var done = new ManualResetEventSlim(false)) {
+            try {
+                if (IsDisposed || !IsHandleCreated) return "\"window_disposed\"";
+                BeginInvoke((Action)(async () => {
+                    try {
+                        if (webView != null && webView.CoreWebView2 != null) {
+                            result = await webView.CoreWebView2.ExecuteScriptAsync(script);
+                        }
+                    } catch (Exception ex) {
+                        result = "\"" + JsonUtil.Escape(ex.Message) + "\"";
+                    } finally {
+                        done.Set();
+                    }
+                }));
+                done.Wait(timeoutMs);
+            } catch (Exception ex) {
+                result = "\"" + JsonUtil.Escape(ex.Message) + "\"";
+            }
+        }
+        return result;
+    }
+
+    private void SendDebugJson(HttpListenerResponse resp, int status, string json) {
+        byte[] buf = Encoding.UTF8.GetBytes(json ?? "{}");
+        resp.StatusCode = status;
+        resp.ContentType = "application/json; charset=utf-8";
+        resp.ContentLength64 = buf.Length;
+        resp.OutputStream.Write(buf, 0, buf.Length);
+        resp.OutputStream.Close();
+    }
+
+    private void HandleDebugRequest(HttpListenerContext ctx) {
+        string path = ctx.Request.Url.AbsolutePath;
+        if (path == "/debug/status") {
+            string health = tts.GetHealthJson(600);
+            string[] logs = log.Snapshot();
+            var sb = new StringBuilder();
+            sb.Append("{");
+            sb.Append("\"url\":\"").Append(JsonUtil.Escape(currentUrl)).Append("\",");
+            sb.Append("\"ttsPort\":").Append(tts.Port).Append(",");
+            sb.Append("\"debugPort\":").Append(tts.DebugPort).Append(",");
+            sb.Append("\"ttsServerPid\":").Append(tts.ServerPid).Append(",");
+            sb.Append("\"ttsSpeaking\":").Append(tts.IsSpeaking ? "true" : "false").Append(",");
+            sb.Append("\"lastMatchedSelector\":\"").Append(JsonUtil.Escape(lastMatchedSelector)).Append("\",");
+            sb.Append("\"lastSpoken\":\"").Append(JsonUtil.Escape(tts.LastSpoken)).Append("\",");
+            sb.Append("\"ttsHealth\":").Append(health).Append(",");
+            sb.Append("\"logs\":[");
+            for (int i = 0; i < logs.Length; i++) {
+                if (i > 0) sb.Append(",");
+                sb.Append("\"").Append(JsonUtil.Escape(logs[i])).Append("\"");
+            }
+            sb.Append("]}");
+            SendDebugJson(ctx.Response, 200, sb.ToString());
+            return;
+        }
+
+        if (path == "/debug/replies") {
+            string raw = EvalJsSync("window.__nlmDebugReplies ? window.__nlmDebugReplies() : JSON.stringify({error:'watcher_missing'})", 3000);
+            // ExecuteScriptAsync double-encodes string returns; unwrap if quoted
+            string outJson = raw ?? "{}";
+            if (outJson.StartsWith("\"") && outJson.EndsWith("\"")) {
+                outJson = Regex.Unescape(outJson.Substring(1, outJson.Length - 2));
+            }
+            SendDebugJson(ctx.Response, 200, outJson);
+            return;
+        }
+
+        if (path == "/debug/tts_stop" && ctx.Request.HttpMethod == "POST") {
+            tts.Stop();
+            log.Add("[debug] tts_stop requested");
+            SendDebugJson(ctx.Response, 200, "{\"ok\":true}");
+            return;
+        }
+
+        if (path == "/debug/tts_speak" && ctx.Request.HttpMethod == "POST") {
+            string body = "";
+            using (var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8)) {
+                body = sr.ReadToEnd();
+            }
+            tts.Speak(body);
+            SendDebugJson(ctx.Response, 200, "{\"ok\":true,\"len\":" + body.Length + "}");
+            return;
+        }
+
+        SendDebugJson(ctx.Response, 404, "{\"ok\":false,\"error\":\"not_found\",\"endpoints\":[\"/debug/status\",\"/debug/replies\",\"/debug/tts_speak\",\"/debug/tts_stop\"]}");
     }
 
     private void SetSpeakingUi(bool speaking) {
         try {
             if (IsDisposed || !IsHandleCreated) return;
-            BeginInvoke((Action)(async () => {
+            BeginInvoke((Action)(() => {
                 try {
                     if (webView != null && webView.CoreWebView2 != null) {
-                        await webView.CoreWebView2.ExecuteScriptAsync(
+                        var _ = webView.CoreWebView2.ExecuteScriptAsync(
                             "window.__nlmTtsSetSpeaking && window.__nlmTtsSetSpeaking(" + (speaking ? "true" : "false") + ");");
                     }
                 } catch {}
@@ -946,9 +1217,12 @@ class MainForm : Form {
             await core.AddScriptToExecuteOnDocumentCreatedAsync(InjectJs);
 
             core.NavigationCompleted += async (s, e) => {
+                currentUrl = core.Source ?? "";
+                log.Add("[nav] completed url=" + currentUrl);
                 try { await core.ExecuteScriptAsync(InjectJs); } catch {}
             };
             core.SourceChanged += async (s, e) => {
+                currentUrl = core.Source ?? "";
                 try { await core.ExecuteScriptAsync(InjectJs); } catch {}
             };
 
@@ -976,6 +1250,14 @@ class MainForm : Form {
         string msg = "";
         try { msg = e.TryGetWebMessageAsString(); } catch { return; }
         if (string.IsNullOrEmpty(msg)) return;
+
+        if (msg.StartsWith("dbg:", StringComparison.Ordinal)) {
+            string d = msg.Substring(4);
+            Match msel = Regex.Match(d, @"sel=([^\s]+)");
+            if (msel.Success) lastMatchedSelector = msel.Groups[1].Value;
+            log.Add("[js] " + d);
+            return;
+        }
 
         if (msg.StartsWith("tts_speak:", StringComparison.Ordinal)) {
             tts.Speak(msg.Substring("tts_speak:".Length));
