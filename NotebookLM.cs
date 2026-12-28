@@ -122,6 +122,7 @@ class DebugLog {
 class TtsManager : IDisposable {
     private readonly string ttsDir;
     private readonly string serverScript;
+    private readonly string mygoOvScript;
     private readonly string gsvRsExe;
     private readonly Action<bool> onSpeakingChanged;
     private readonly DebugLog log;
@@ -159,6 +160,7 @@ class TtsManager : IDisposable {
     public TtsManager(string appDir, Action<bool> onSpeakingChanged, DebugLog log) {
         this.ttsDir = Path.Combine(appDir, "tts");
         this.serverScript = Path.Combine(ttsDir, "zipvoice_server.py");
+        this.mygoOvScript = Path.Combine(ttsDir, "mygo_ov_server.py");
         this.gsvRsExe = Path.Combine(ttsDir, "gsv_http_server.exe");
         this.onSpeakingChanged = onSpeakingChanged;
         this.log = log;
@@ -255,11 +257,14 @@ class TtsManager : IDisposable {
     }
 
     public void EnsureServerStarted() {
-        bool useGsvRs = File.Exists(gsvRsExe)
+        bool useMygoOv = string.Equals(engine, "mygo_ov", StringComparison.OrdinalIgnoreCase)
+            && File.Exists(mygoOvScript);
+        bool useGsvRs = !useMygoOv
+            && File.Exists(gsvRsExe)
             && (string.Equals(engine, "gsv_rs", StringComparison.OrdinalIgnoreCase) || Directory.Exists(modelDir));
 
-        if (!useGsvRs && !File.Exists(serverScript)) {
-            log.Add("[tts] no TTS backend found (missing gsv_http_server.exe and zipvoice_server.py)");
+        if (!useMygoOv && !useGsvRs && !File.Exists(serverScript)) {
+            log.Add("[tts] no TTS backend found (missing mygo_ov_server.py, gsv_http_server.exe, and zipvoice_server.py)");
             return;
         }
         lock (syncLock) {
@@ -270,6 +275,31 @@ class TtsManager : IDisposable {
                 serverProc = null;
             }
             if (IsServerReachable(400)) return;
+
+            if (useMygoOv) {
+                string pyOv = ResolvePythonExe();
+                if (string.IsNullOrEmpty(pyOv)) {
+                    log.Add("[tts] python.exe not found for mygo_ov");
+                    return;
+                }
+                try {
+                    var psi = new ProcessStartInfo {
+                        FileName = pyOv,
+                        Arguments = "\"" + mygoOvScript + "\" --port " + port,
+                        WorkingDirectory = ttsDir,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        WindowStyle = ProcessWindowStyle.Hidden,
+                        RedirectStandardOutput = false,
+                        RedirectStandardError = false
+                    };
+                    serverProc = Process.Start(psi);
+                    log.Add("[tts] started mygo_ov pid=" + (serverProc != null ? serverProc.Id : 0) + " port=" + port);
+                } catch (Exception ex) {
+                    log.Add("[tts] failed to start mygo_ov: " + ex.Message);
+                }
+                return;
+            }
 
             if (useGsvRs) {
                 if (string.IsNullOrEmpty(refWav) || !File.Exists(refWav)) {

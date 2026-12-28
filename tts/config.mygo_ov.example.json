@@ -1,0 +1,11 @@
+{
+  "engine": "mygo_ov",
+  "model_dir": "mygo_v23",
+  "speaker": "三月七1",
+  "device": "auto",
+  "length_scale": 1.22,
+  "noise_scale": 0.6,
+  "static_ty": 448,
+  "port": 18765,
+  "debug_port": 18766
+}

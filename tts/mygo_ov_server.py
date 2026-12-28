@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""OpenVINO GPU-accelerated MyGO Bert-VITS2 v2.3 TTS HTTP Server (Split Pipeline).
+
+Architecture (fixes Transformer attention zero-padding leak on OpenVINO GPU):
+  - vits_enc_dp.onnx : ORT CPU (4 threads, dynamic exact length)
+  - vits_flow.onnx   : ORT CPU (4 threads, dynamic exact length, zero padding leak)
+  - vits_dec.onnx    : pure HiFi-GAN Conv1d/ConvTranspose1d vocoder, static Ty=448
+                       on OpenVINO GPU FP32 (auto-fallback to OpenVINO CPU FP32)
+
+Uses 100% pure-ZH (lang_id=0) phoneme encoding with crisp Chinese letter/word
+mapping for A-Z acronyms and common tech terms (no torch/transformers/BERT).
+
+HTTP API (compatible with NotebookLM Desktop WebView2 wrapper):
+  GET  /health  -> JSON status
+  POST /tts     -> JSON {"text": "...", "speaker": "...", "length_scale": ...} -> audio/wav
+  POST /cancel  -> interrupts pending synthesis requests
+"""
+
+import argparse
+import io
+import json
+import os
+import re
+import sys
+import threading
+import time
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+TTS_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Allow isolated pure-Python / OpenVINO dependencies inside tts/_pydeps
+PYDEPS_DIR = os.path.join(TTS_DIR, "_pydeps")
+if os.path.isdir(PYDEPS_DIR) and PYDEPS_DIR not in sys.path:
+    sys.path.insert(0, PYDEPS_DIR)
+
+import numpy as np
+import onnxruntime as ort
+
+CONFIG_PATH = os.path.join(TTS_DIR, "config.json")
+
+
+def load_server_config():
+    cfg = {
+        "model_dir": "mygo_v23",
+        "speaker": "そよ",
+        "device": "auto",
+        "length_scale": 1.22,
+        "noise_scale": 0.6,
+        "port": 18765,
+        "static_ty": 448,
+    }
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for k in (
+                "model_dir",
+                "speaker",
+                "device",
+                "length_scale",
+                "noise_scale",
+                "port",
+                "static_ty",
+            ):
+                if k in data and data[k] is not None:
+                    cfg[k] = data[k]
+        except Exception as e:
+            print(f"[mygo_ov] config load warning: {e}", flush=True)
+    return cfg
+
+
+SERVER_CFG = load_server_config()
+MODEL_DIR = (
+    SERVER_CFG["model_dir"]
+    if os.path.isabs(SERVER_CFG["model_dir"])
+    else os.path.join(TTS_DIR, SERVER_CFG["model_dir"])
+)
+if os.path.isdir(MODEL_DIR) and MODEL_DIR not in sys.path:
+    sys.path.insert(0, MODEL_DIR)
+
+from text.symbols import symbols
+from text import chinese as zh_frontend
+
+SYMBOL_TO_ID = {s: i for i, s in enumerate(symbols)}
+
+# Pure-ZH crisp pronunciation mapping (avoids untrained EN/JP zero-BERT artifacts)
+LETTER_ZH = {
+    "A": "诶", "B": "逼", "C": "西", "D": "迪", "E": "伊", "F": "艾夫", "G": "吉",
+    "H": "艾尺", "I": "艾", "J": "杰", "K": "开", "L": "艾勒", "M": "艾姆", "N": "恩",
+    "O": "欧", "P": "批", "Q": "丘", "R": "阿尔", "S": "艾丝", "T": "踢", "U": "优",
+    "V": "维", "W": "达布溜", "X": "艾克斯", "Y": "歪", "Z": "贼",
+}
+
+WORD_ZH = {
+    "NOTEBOOKLM": "笔记本",
+    "NOTEBOOK": "笔记本",
+    "INTEL": "英特尔",
+    "WINDOWS": "温斗斯",
+    "PYTHON": "派森",
+    "PDF": "批、迪、艾夫",
+    "API": "诶、批、艾",
+    "AI": "诶、艾",
+    "GPU": "吉、批、优",
+    "CPU": "西、批、优",
+    "NPU": "恩、批、优",
+}
+
+
+def ascii_to_zh(text):
+    def repl(m):
+        w = m.group(0)
+        up = w.upper()
+        if up in WORD_ZH:
+            return WORD_ZH[up]
+        if len(w) <= 5:
+            return "、".join(LETTER_ZH.get(ch, ch) for ch in up)
+        return ""
+
+    s = re.sub(r"[A-Za-z]+", repl, text)
+    s = re.sub(r"([，。、！？；])\1+", r"\1", s)
+    s = s.replace("，、", "，").replace("、，", "，")
+    return s
+
+
+def intersperse(lst, item):
+    result = [item] * (len(lst) * 2 + 1)
+    result[1::2] = lst
+    return result
+
+
+def clean_and_encode_zh(text, add_blank=True):
+    """Convert Chinese + ASCII text into pure-ZH (lang_id=0) token IDs."""
+    text = text.strip()
+    if not text:
+        return [], [], []
+
+    spoken = ascii_to_zh(text)
+    norm = zh_frontend.text_normalize(spoken)
+    if not norm:
+        return [], [], []
+
+    try:
+        phs, tns, _ = zh_frontend.g2p(norm)
+    except Exception:
+        phs, tns, _ = zh_frontend._g2p([norm])
+        phs = ["_"] + phs + ["_"]
+        tns = [0] + tns + [0]
+
+    phone_ids = [SYMBOL_TO_ID[x] for x in phs if x in SYMBOL_TO_ID]
+    tone_ids = [tn for x, tn in zip(phs, tns) if x in SYMBOL_TO_ID]
+    lang_ids = [0] * len(phone_ids)
+
+    if len(phone_ids) <= 2:
+        return [], [], []
+
+    if add_blank:
+        phone_ids = intersperse(phone_ids, 0)
+        tone_ids = intersperse(tone_ids, 0)
+        lang_ids = intersperse(lang_ids, 0)
+
+    return phone_ids, tone_ids, lang_ids
+
+
+def generate_path_np(duration, mask):
+    # duration: [b, 1, t_x], mask: [b, 1, t_y, t_x]
+    b, _, t_y, t_x = mask.shape
+    cum_dur = np.cumsum(duration, axis=-1).reshape(b * t_x)
+    idx = np.arange(t_y, dtype=np.float32)[None, :]
+    path = (idx < cum_dur[:, None]).astype(np.float32)
+    path = path.reshape(b, t_x, t_y).transpose(0, 2, 1)
+    path[:, :, 1:] = path[:, :, 1:] - path[:, :, :-1]
+    return path[:, None, :, :] * mask
+
+
+def pcm_to_wav_bytes(audio, sr):
+    arr = np.clip(np.asarray(audio, dtype=np.float32), -1.0, 1.0)
+    pcm = (arr * 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(int(sr))
+        w.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+def split_text_halves(text):
+    text = text.strip()
+    if len(text) <= 2:
+        return [text]
+    mid = len(text) // 2
+    puncs = set("，。！？；、,.!?;")
+    best_idx = -1
+    best_dist = len(text)
+    for i, ch in enumerate(text):
+        if ch in puncs and 0 < i < len(text) - 1:
+            d = abs(i - mid)
+            if d < best_dist:
+                best_dist = d
+                best_idx = i
+    if best_idx > 0:
+        return [text[: best_idx + 1].strip(), text[best_idx + 1 :].strip()]
+    return [text[:mid].strip(), text[mid:].strip()]
+
+
+class MygoOvEngine:
+    def __init__(self, cfg, model_dir):
+        self.cfg = cfg
+        self.model_dir = model_dir
+        self.static_ty = int(cfg.get("static_ty", 448))
+        self.default_speaker = cfg.get("speaker", "そよ")
+        self.default_length_scale = float(cfg.get("length_scale", 1.22))
+        self.default_noise_scale = float(cfg.get("noise_scale", 0.6))
+        self.requested_device = str(cfg.get("device", "auto")).upper()
+
+        self.ready = False
+        self.error = None
+        self.active_device = "uninitialized"
+        self.use_static_gpu = False
+        self.sample_rate = 44100
+        self.add_blank = True
+        self.hop_length = 512
+        self.inter_channels = 192
+        self.gin_channels = 512
+        self.spk2id = {}
+        self.sess_enc = None
+        self.sess_flow = None
+        self.ov_dec = None
+        self.lock = threading.Lock()
+        self.cancel_gen = 0
+
+    def load(self):
+        t0 = time.time()
+        try:
+            hps_path = os.path.join(self.model_dir, "config.json")
+            enc_path = os.path.join(self.model_dir, "vits_enc_dp.onnx")
+            flow_path = os.path.join(self.model_dir, "vits_flow.onnx")
+            dec_path = os.path.join(self.model_dir, "vits_dec.onnx")
+
+            with open(hps_path, "r", encoding="utf-8") as f:
+                hps = json.load(f)
+            self.sample_rate = int(hps["data"]["sampling_rate"])
+            self.add_blank = bool(hps["data"].get("add_blank", True))
+            self.hop_length = int(hps["data"].get("hop_length", 512))
+            self.inter_channels = int(hps["model"].get("inter_channels", 192))
+            self.gin_channels = int(hps["model"].get("gin_channels", 512))
+            self.spk2id = {k: int(v) for k, v in hps["data"]["spk2id"].items()}
+
+            print("[mygo_ov] warming jieba...", flush=True)
+            _ = zh_frontend.g2p(zh_frontend.text_normalize("你好。"))
+
+            print("[mygo_ov] loading enc_dp + flow on ORT CPU (4 threads)...", flush=True)
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = 4
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            self.sess_enc = ort.InferenceSession(
+                enc_path, sess_options=so, providers=["CPUExecutionProvider"]
+            )
+            self.sess_flow = ort.InferenceSession(
+                flow_path, sess_options=so, providers=["CPUExecutionProvider"]
+            )
+
+            print("[mygo_ov] initializing OpenVINO for vits_dec...", flush=True)
+            import openvino as ov
+
+            core = ov.Core()
+            cache_dir = os.path.join(TTS_DIR, "ov_cache_dec_f32")
+            os.makedirs(cache_dir, exist_ok=True)
+            core.set_property({"CACHE_DIR": cache_dir})
+            avail = list(core.available_devices)
+            print(f"[mygo_ov] OpenVINO devices={avail}", flush=True)
+
+            model = core.read_model(dec_path)
+            want_gpu = self.requested_device in ("AUTO", "GPU") and "GPU" in avail
+
+            compiled = False
+            if want_gpu:
+                try:
+                    model_gpu = core.read_model(dec_path)
+                    model_gpu.reshape(
+                        {
+                            "z": [1, self.inter_channels, self.static_ty],
+                            "g": [1, self.gin_channels, 1],
+                        }
+                    )
+                    print(
+                        f"[mygo_ov] compiling static vits_dec (Ty={self.static_ty}) on GPU FP32...",
+                        flush=True,
+                    )
+                    self.ov_dec = core.compile_model(
+                        model_gpu,
+                        "GPU",
+                        {
+                            "INFERENCE_PRECISION_HINT": "f32",
+                            "PERFORMANCE_HINT": "LATENCY",
+                        },
+                    )
+                    self.active_device = "GPU"
+                    self.use_static_gpu = True
+                    compiled = True
+                except Exception as ge:
+                    print(f"[mygo_ov] GPU compile failed, falling back to CPU: {ge}", flush=True)
+
+            if not compiled:
+                print("[mygo_ov] compiling dynamic vits_dec on CPU FP32 (4 threads)...", flush=True)
+                self.ov_dec = core.compile_model(
+                    model,
+                    "CPU",
+                    {
+                        "INFERENCE_PRECISION_HINT": "f32",
+                        "INFERENCE_NUM_THREADS": "4",
+                    },
+                )
+                self.active_device = "CPU"
+                self.use_static_gpu = False
+
+            # Warmup once
+            _ = self._synth_one("你好。", self.default_speaker, self.default_length_scale)
+
+            self.ready = True
+            self.error = None
+            print(
+                f"[mygo_ov] READY in {time.time() - t0:.2f}s device={self.active_device} "
+                f"static_ty={self.static_ty if self.use_static_gpu else 0} spk={self.default_speaker}",
+                flush=True,
+            )
+        except Exception as e:
+            self.error = str(e)
+            self.ready = False
+            print(f"[mygo_ov] LOAD ERROR: {e}", flush=True)
+
+    def _run_dec(self, z, g):
+        y_len = z.shape[2]
+        if self.use_static_gpu:
+            z_pad = np.zeros((1, self.inter_channels, self.static_ty), dtype=np.float32)
+            z_pad[:, :, :y_len] = z
+            res = self.ov_dec([z_pad, g])
+            audio = np.asarray(res[self.ov_dec.output(0)], dtype=np.float32)[0, 0]
+            return audio[: y_len * self.hop_length]
+        else:
+            res = self.ov_dec([z, g])
+            return np.asarray(res[self.ov_dec.output(0)], dtype=np.float32)[0, 0]
+
+    def _synth_one(self, text, speaker, length_scale, depth=0):
+        phone, tone, language = clean_and_encode_zh(text, add_blank=self.add_blank)
+        if not phone:
+            return np.zeros((0,), dtype=np.float32)
+
+        sid_val = self.spk2id.get(speaker, self.spk2id.get(self.default_speaker, 64))
+        sid = np.array([sid_val], dtype=np.int64)
+        T = len(phone)
+        x = np.array([phone], dtype=np.int64)
+        x_lengths = np.array([T], dtype=np.int64)
+        tone_arr = np.array([tone], dtype=np.int64)
+        lang_arr = np.array([language], dtype=np.int64)
+        zeros_b = np.zeros((1, 1024, T), dtype=np.float32)
+
+        m_p, logs_p, x_mask, logw, g = self.sess_enc.run(
+            None,
+            {
+                "x": x,
+                "x_lengths": x_lengths,
+                "sid": sid,
+                "tone": tone_arr,
+                "language": lang_arr,
+                "bert": zeros_b,
+                "ja_bert": zeros_b,
+                "en_bert": zeros_b,
+            },
+        )
+        w = np.exp(logw) * x_mask * float(length_scale)
+        w_ceil = np.ceil(w)
+        y_len = max(1, int(np.sum(w_ceil)))
+
+        if self.use_static_gpu and y_len > self.static_ty:
+            if depth < 4 and len(text) > 2:
+                parts = split_text_halves(text)
+                if len(parts) > 1:
+                    chunks = [
+                        self._synth_one(p, speaker, length_scale, depth + 1)
+                        for p in parts
+                        if p
+                    ]
+                    return np.concatenate(chunks) if chunks else np.zeros((0,), dtype=np.float32)
+            y_len = self.static_ty
+
+        y_mask = np.ones((1, 1, y_len), dtype=np.float32)
+        attn_mask = (x_mask[:, :, None, :] * y_mask[:, :, :, None]).astype(np.float32)
+        attn = generate_path_np(w_ceil, attn_mask).squeeze(1)
+
+        m_p_y = np.matmul(attn, m_p.transpose(0, 2, 1)).transpose(0, 2, 1)
+        logs_p_y = np.matmul(attn, logs_p.transpose(0, 2, 1)).transpose(0, 2, 1)
+        z_p = (
+            m_p_y
+            + np.random.randn(*m_p_y.shape).astype(np.float32)
+            * np.exp(logs_p_y)
+            * self.default_noise_scale
+        ).astype(np.float32)
+
+        # Flow runs on exact unpadded length (no Transformer attention padding leak)
+        z = self.sess_flow.run(None, {"z_p": z_p, "y_mask": y_mask, "g": g})[0]
+        return self._run_dec(z, g)
+
+    def synthesize(self, text, speaker=None, length_scale=None, req_gen=None):
+        spk = speaker if speaker in self.spk2id else self.default_speaker
+        ls = float(length_scale) if length_scale is not None else self.default_length_scale
+        with self.lock:
+            if req_gen is not None and req_gen != self.cancel_gen:
+                return None, 0.0
+            t0 = time.time()
+            audio = self._synth_one(text, spk, ls)
+            elapsed = time.time() - t0
+            return audio, elapsed
+
+
+ENGINE = MygoOvEngine(SERVER_CFG, MODEL_DIR)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send_json(self, code, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        if self.path.startswith("/health"):
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "ready": ENGINE.ready,
+                    "engine": "mygo_ov",
+                    "device": ENGINE.active_device,
+                    "speaker": ENGINE.default_speaker,
+                    "sample_rate": ENGINE.sample_rate,
+                    "static_ty": ENGINE.static_ty if ENGINE.use_static_gpu else 0,
+                    "pipeline": "split_flow_cpu_dec_ov",
+                    "error": ENGINE.error,
+                },
+            )
+            return
+        self._send_json(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self):
+        if self.path.startswith("/cancel"):
+            ENGINE.cancel_gen += 1
+            self._send_json(200, {"ok": True})
+            return
+
+        if self.path.startswith("/tts"):
+            if not ENGINE.ready:
+                self._send_json(503, {"ok": False, "error": ENGINE.error or "model loading"})
+                return
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except Exception as e:
+                self._send_json(400, {"ok": False, "error": f"bad json: {e}"})
+                return
+
+            text = str(data.get("text", "")).strip()
+            if not text:
+                self._send_json(400, {"ok": False, "error": "empty text"})
+                return
+            speaker = data.get("speaker")
+            length_scale = data.get("length_scale")
+            my_gen = ENGINE.cancel_gen
+
+            try:
+                audio, elapsed = ENGINE.synthesize(
+                    text, speaker=speaker, length_scale=length_scale, req_gen=my_gen
+                )
+            except Exception as e:
+                print(f"[mygo_ov] synth error: {e}", flush=True)
+                self._send_json(500, {"ok": False, "error": str(e)})
+                return
+
+            if audio is None or audio.size == 0:
+                self._send_json(204, {"ok": False, "error": "cancelled or empty"})
+                return
+
+            dur = float(len(audio)) / float(ENGINE.sample_rate)
+            rtf = elapsed / dur if dur > 0 else 0.0
+            print(
+                f"[mygo_ov] dev={ENGINE.active_device} dur={dur:.2f}s el={elapsed:.3f}s rtf={rtf:.3f} text={text[:40]}",
+                flush=True,
+            )
+            wav_bytes = pcm_to_wav_bytes(audio, ENGINE.sample_rate)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(wav_bytes)))
+                self.send_header("X-Audio-Duration", f"{dur:.3f}")
+                self.send_header("X-Synth-Elapsed", f"{elapsed:.3f}")
+                self.send_header("X-RTF", f"{rtf:.3f}")
+                self.end_headers()
+                self.wfile.write(wav_bytes)
+            except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
+                pass
+            return
+
+        self._send_json(404, {"ok": False, "error": "not found"})
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=int(SERVER_CFG.get("port", 18765)))
+    parser.add_argument("--host", default="127.0.0.1")
+    args = parser.parse_args()
+
+    loader = threading.Thread(target=ENGINE.load, daemon=True)
+    loader.start()
+
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"[mygo_ov] listening on http://{args.host}:{args.port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

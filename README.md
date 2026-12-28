@@ -73,6 +73,13 @@ To customize the voice, place a mono WAV file at `tts\ref.wav` and create `tts\c
 }
 ```
 
+### Option C (Fastest on Intel Arc / XPU): OpenVINO Bert-VITS2 v2.3 (`mygo_ov`)
+Non-autoregressive split pipeline achieving **`RTF ≈ 0.50–0.65`** (faster than real-time, 44.1 kHz) on Intel Arc integrated GPU with automatic CPU fallback and zero PyTorch / Transformers / BERT downloads:
+- `vits_enc_dp.onnx` + `vits_flow.onnx` run on ONNX Runtime CPU (4 threads, dynamic exact length — avoids Transformer attention zero-padding leaks).
+- `vits_dec.onnx` (pure HiFi-GAN Conv1d/ConvTranspose1d vocoder) runs static `Ty=448` on OpenVINO **GPU FP32** (or CPU FP32 fallback when no Intel GPU is available).
+- Pure-`ZH` (`lang_id=0`) frontend with crisp Chinese letter spelling for short ASCII acronyms (`A–E`, `CPU`, `GPU`, `PDF`, etc.) and `NOTEBOOKLM` -> `笔记本`.
+- Copy `tts/config.mygo_ov.example.json` to `tts/config.json` (gitignored), place exported ONNX models + `text/` helpers under `tts/mygo_v23/`, and run Python 3.10+ with `openvino`, `onnxruntime`, `numpy`, `jieba`, `pypinyin`, `cn2an` (either in your environment or isolated inside `tts/_pydeps/`).
+
 ## 中文简介
 
 一个超轻量的 Windows 原生无边框 NotebookLM 桌面壳（C# + 系统自带 Edge WebView2，编译后 EXE 仅约 85 KB，无需 Electron）。
