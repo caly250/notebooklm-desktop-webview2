@@ -44,20 +44,13 @@ Requires Windows 10/11, the built-in .NET Framework 4.x `csc.exe`, and the Micro
 Model weights are **not** committed to git. Two local CPU backends are supported with automatic 1-ahead pre-fetch pipelining:
 
 ### Option A: Rust `gpt-sovits-onnx-rs` (`V2Pro-mobile`, recommended for anime voice cloning)
-- Build [`tts/gsv_http_server.rs`](tts/gsv_http_server.rs) inside [`bailu-dev/gpt-sovits-onnx-rs`](https://github.com/bailu-dev/gpt-sovits-onnx-rs) and place `gsv_http_server.exe` + `onnxruntime*.dll` under `tts/`.
-- Download `V2Pro-mobile` from HuggingFace `mikv39/gpt-sovits-onnx-custom` into `tts/models/V2Pro-mobile`.
-- Configure `tts/config.json` (gitignored):
-  ```json
-  {
-    "engine": "gsv_rs",
-    "model_dir": "models/V2Pro-mobile",
-    "ref_wav": "ref.wav",
-    "ref_text": "exact transcript of ref.wav",
-    "ref_lang": "auto",
-    "port": 18765,
-    "debug_port": 18766
-  }
+- **Fastest way**: Download the prebuilt zip from [GitHub Releases (`v0.2.0`)](https://github.com/caly250/notebooklm-desktop-webview2/releases/tag/v0.2.0) (already includes `NotebookLM.exe`, WebView2 DLLs, and statically-linked `gsv_http_server.exe` — no Rust or Python required!).
+- Run the one-click model downloader (auto-detects Windows system proxy):
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\tts\setup_gsv_rs.ps1
   ```
+- Place your own 3–10s mono WAV at `tts\ref.wav` and update `ref_text` / `ref_lang` in `tts\config.json` (gitignored, generated from `tts\config.example.json`).
+- *(To build from source instead, compile [`tts/gsv_http_server.rs`](tts/gsv_http_server.rs) inside [`bailu-dev/gpt-sovits-onnx-rs`](https://github.com/bailu-dev/gpt-sovits-onnx-rs) and place `gsv_http_server.exe` under `tts/`.)*
 
 ### Option B: Python ZipVoice (Fallback)
 Run the setup script once on any Windows PC (requires Python 3.9+):

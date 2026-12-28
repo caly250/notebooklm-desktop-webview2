@@ -1,0 +1,9 @@
+{
+  "engine": "gsv_rs",
+  "model_dir": "models/V2Pro-mobile",
+  "ref_wav": "ref.wav",
+  "ref_text": "Replace with the exact transcript of your 3-10s mono WAV file",
+  "ref_lang": "auto",
+  "port": 18765,
+  "debug_port": 18766
+}
