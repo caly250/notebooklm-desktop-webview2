@@ -107,6 +107,12 @@ class ZipVoiceEngine:
         self.ref_sr = 24000
         self.lock = threading.Lock()
         self.synth_lock = threading.Lock()
+        self.gen = 0
+
+    def cancel(self):
+        with self.lock:
+            self.gen += 1
+            return self.gen
 
     def load(self):
         try:
@@ -148,13 +154,17 @@ class ZipVoiceEngine:
             self.error = str(e)
             print(f"[zipvoice] Load error: {e}", flush=True)
 
-    def synthesize(self, text, speed=None, steps=None):
+    def synthesize(self, text, speed=None, steps=None, req_gen=None):
         if not self.ready:
             raise RuntimeError(self.error or "Model is still loading")
         spd = float(speed if speed is not None else self.cfg["speed"])
         st = int(steps if steps is not None else self.cfg["num_steps"])
         ref_txt = self.cfg.get("ref_text", "")
         with self.synth_lock:
+            if req_gen is not None:
+                with self.lock:
+                    if req_gen != self.gen:
+                        return None
             t0 = time.time()
             gen = self.tts.generate(
                 text,
@@ -164,6 +174,10 @@ class ZipVoiceEngine:
                 speed=spd,
                 num_steps=st,
             )
+            if req_gen is not None:
+                with self.lock:
+                    if req_gen != self.gen:
+                        return None
             wav_bytes = encode_wav_bytes(gen.samples, gen.sample_rate)
             dur = len(gen.samples) / float(gen.sample_rate) if gen.sample_rate else 0.0
             el = time.time() - t0
@@ -196,7 +210,12 @@ def make_handler(engine):
             self._send_json(404, {"ok": False, "error": "not found"})
 
         def do_POST(self):
-            if self.path.split("?", 1)[0] != "/tts":
+            route = self.path.split("?", 1)[0]
+            if route == "/cancel":
+                g = engine.cancel()
+                self._send_json(200, {"ok": True, "gen": g})
+                return
+            if route != "/tts":
                 self._send_json(404, {"ok": False, "error": "not found"})
                 return
             try:
@@ -207,11 +226,17 @@ def make_handler(engine):
                 if not text:
                     self._send_json(400, {"ok": False, "error": "empty text"})
                     return
+                with engine.lock:
+                    my_gen = engine.gen
                 wav_bytes = engine.synthesize(
                     text,
                     speed=data.get("speed"),
                     steps=data.get("steps"),
+                    req_gen=my_gen,
                 )
+                if wav_bytes is None:
+                    self._send_json(200, {"ok": False, "cancelled": True})
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "audio/wav")
                 self.send_header("Content-Length", str(len(wav_bytes)))

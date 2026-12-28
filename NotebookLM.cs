@@ -307,8 +307,19 @@ class TtsManager : IDisposable {
         }
         try { if (oldCts != null) oldCts.Cancel(); } catch {}
         try { if (oldPlayer != null) oldPlayer.Stop(); } catch {}
+        Task.Run(() => SendCancel());
         IsSpeaking = false;
         NotifySpeaking(false);
+    }
+
+    private void SendCancel() {
+        try {
+            var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/cancel");
+            req.Method = "POST";
+            req.ContentLength = 0;
+            req.Timeout = 1000;
+            using (var resp = (HttpWebResponse)req.GetResponse()) {}
+        } catch {}
     }
 
     public void Speak(string text) {
@@ -335,6 +346,7 @@ class TtsManager : IDisposable {
         }
         try { if (prevCts != null) prevCts.Cancel(); } catch {}
         try { if (prevPlayer != null) prevPlayer.Stop(); } catch {}
+        if (prevCts != null) Task.Run(() => SendCancel());
 
         Task.Run(() => {
             bool notified = false;
@@ -405,14 +417,18 @@ class TtsManager : IDisposable {
             req.Method = "POST";
             req.ContentType = "application/json; charset=utf-8";
             req.ContentLength = body.Length;
-            req.Timeout = 45000;
-            req.ReadWriteTimeout = 45000;
+            req.Timeout = 60000;
+            req.ReadWriteTimeout = 60000;
             using (var rs = req.GetRequestStream()) {
                 rs.Write(body, 0, body.Length);
             }
             using (var resp = (HttpWebResponse)req.GetResponse())
             using (var s = resp.GetResponseStream())
             using (var ms = new MemoryStream()) {
+                string ct = resp.ContentType ?? "";
+                if (ct.IndexOf("audio/wav", StringComparison.OrdinalIgnoreCase) < 0) {
+                    return null;
+                }
                 byte[] buf = new byte[8192];
                 int read;
                 while ((read = s.Read(buf, 0, buf.Length)) > 0) {
@@ -430,22 +446,27 @@ class TtsManager : IDisposable {
 
     private static List<string> SplitSentences(string text) {
         var result = new List<string>();
-        string cleaned = Regex.Replace(text ?? "", @"\s+", " ").Trim();
+        string cleaned = text ?? "";
+        // Strip emojis / surrogate pairs / dingbats / markdown formatting symbols
+        cleaned = Regex.Replace(cleaned, @"[\uD800-\uDBFF][\uDC00-\uDFFF]", "");
+        cleaned = Regex.Replace(cleaned, @"[\u2600-\u27BF\uFE0F\u200D\u2022\u00B7*#`_~]", " ");
+        cleaned = Regex.Replace(cleaned, @"\s+", " ").Trim();
         if (cleaned.Length == 0) return result;
-        if (cleaned.Length > 2000) cleaned = cleaned.Substring(0, 2000);
+        if (cleaned.Length > 1000) cleaned = cleaned.Substring(0, 1000);
 
-        string[] parts = Regex.Split(cleaned, @"(?<=[。！？!?；;\n])");
+        // Split into crisp short clauses so CPU ZipVoice starts speaking fast without timing out
+        string[] parts = Regex.Split(cleaned, @"(?<=[。！？!?；;，,：:\n])");
         var current = new StringBuilder();
         foreach (string raw in parts) {
             string p = raw.Trim();
             if (p.Length == 0) continue;
-            if (current.Length > 0 && current.Length + p.Length > 100) {
+            if (current.Length > 0 && current.Length + p.Length > 38) {
                 result.Add(current.ToString().Trim());
                 current.Clear();
             }
-            if (p.Length > 120) {
-                for (int i = 0; i < p.Length; i += 100) {
-                    result.Add(p.Substring(i, Math.Min(100, p.Length - i)).Trim());
+            if (p.Length > 45) {
+                for (int i = 0; i < p.Length; i += 35) {
+                    result.Add(p.Substring(i, Math.Min(35, p.Length - i)).Trim());
                 }
             } else {
                 if (current.Length > 0) current.Append(" ");
@@ -788,9 +809,10 @@ class MainForm : Form {
     // --- Auto-read watcher for NotebookLM assistant replies ---
     if (!window.__nlmTtsWatcher && /notebook(lm)?\.google\.com/i.test(location.hostname)) {
         const REPLY_SELECTORS = [
-            'chat-message .to-user-container',
+            'chat-message .to-user-message-card-content .message-text-content',
+            'chat-message .to-user-container .message-text-content',
             'chat-message .to-user-message-card-content',
-            'chat-message .message-text-content',
+            'chat-message .to-user-container',
             '.to-user-message-card-content',
             '.to-user-container .message-content'
         ];
@@ -798,6 +820,7 @@ class MainForm : Form {
         const spokenMap = new WeakMap();
         let lastUrl = location.href;
         let baselineReady = false;
+        let baselineTimer = null;
         let lastSpokenGlobal = '';
         let pendingEl = null;
         let pendingText = '';
@@ -817,7 +840,7 @@ class MainForm : Form {
             if (!el) return '';
             const clone = el.cloneNode(true);
             const drop = clone.querySelectorAll(
-                'button, mat-icon, .citation-marker, source-inline-chip, sup, [aria-hidden=""true""], [role=""button""], .action-buttons, .message-actions'
+                'button, mat-icon, .citation-marker, source-inline-chip, sup, [aria-hidden=""true""], [role=""button""], .action-buttons, .message-actions, mat-expansion-panel, .thinking-container, .thought-container, .thoughts-container, [class*=""thought""], [class*=""thinking""], [class*=""reasoning""]'
             );
             for (const d of drop) d.remove();
             return (clone.textContent || '')
@@ -840,6 +863,13 @@ class MainForm : Form {
 
         function snapshotBaseline() {
             const info = getReplyInfo();
+            if (info.nodes.length === 0) {
+                // History hasn't rendered yet on notebook load; retry instead of prematurely arming
+                baselineReady = false;
+                if (baselineTimer) clearTimeout(baselineTimer);
+                baselineTimer = setTimeout(snapshotBaseline, 1200);
+                return;
+            }
             for (const node of info.nodes) baseline.add(node);
             baselineReady = true;
             pendingEl = null;
