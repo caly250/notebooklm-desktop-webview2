@@ -2,13 +2,15 @@
 """OpenVINO GPU-accelerated MyGO Bert-VITS2 v2.3 TTS HTTP Server (Split Pipeline).
 
 Architecture (fixes Transformer attention zero-padding leak on OpenVINO GPU):
+  - zh_bert.onnx     : optional OpenVINO GPU FP16 (static_seq=96, pure-Python vocab.txt
+                       tokenizer; auto-fallback to CPU or zero-BERT if absent)
   - vits_enc_dp.onnx : ORT CPU (4 threads, dynamic exact length)
   - vits_flow.onnx   : ORT CPU (4 threads, dynamic exact length, zero padding leak)
   - vits_dec.onnx    : pure HiFi-GAN Conv1d/ConvTranspose1d vocoder, static Ty=448
                        on OpenVINO GPU FP32 (auto-fallback to OpenVINO CPU FP32)
 
 Uses 100% pure-ZH (lang_id=0) phoneme encoding with crisp Chinese letter/word
-mapping for A-Z acronyms and common tech terms (no torch/transformers/BERT).
+mapping for short ASCII acronyms (no torch/transformers required at runtime).
 
 HTTP API (compatible with NotebookLM Desktop WebView2 wrapper):
   GET  /health  -> JSON status
@@ -49,6 +51,8 @@ def load_server_config():
         "noise_scale": 0.6,
         "port": 18765,
         "static_ty": 448,
+        "use_bert": True,
+        "bert_static_seq": 96,
     }
     if os.path.exists(CONFIG_PATH):
         try:
@@ -62,6 +66,8 @@ def load_server_config():
                 "noise_scale",
                 "port",
                 "static_ty",
+                "use_bert",
+                "bert_static_seq",
             ):
                 if k in data and data[k] is not None:
                     cfg[k] = data[k]
@@ -130,18 +136,19 @@ def intersperse(lst, item):
 
 
 def clean_and_encode_zh(text, add_blank=True):
-    """Convert Chinese + ASCII text into pure-ZH (lang_id=0) token IDs."""
+    """Convert Chinese + ASCII text into (phone_ids, tone_ids, lang_ids, norm_text, w2p_blank)."""
     text = text.strip()
     if not text:
-        return [], [], []
+        return [], [], [], "", None
 
     spoken = ascii_to_zh(text)
     norm = zh_frontend.text_normalize(spoken)
     if not norm:
-        return [], [], []
+        return [], [], [], "", None
 
+    w2p_raw = None
     try:
-        phs, tns, _ = zh_frontend.g2p(norm)
+        phs, tns, w2p_raw = zh_frontend.g2p(norm)
     except Exception:
         phs, tns, _ = zh_frontend._g2p([norm])
         phs = ["_"] + phs + ["_"]
@@ -152,14 +159,22 @@ def clean_and_encode_zh(text, add_blank=True):
     lang_ids = [0] * len(phone_ids)
 
     if len(phone_ids) <= 2:
-        return [], [], []
+        return [], [], [], "", None
 
+    w2p_blank = None
     if add_blank:
         phone_ids = intersperse(phone_ids, 0)
         tone_ids = intersperse(tone_ids, 0)
         lang_ids = intersperse(lang_ids, 0)
+        if w2p_raw is not None and len(w2p_raw) == len(norm) + 2:
+            cand = [w * 2 for w in w2p_raw]
+            cand[0] += 1
+            if sum(cand) == len(phone_ids):
+                w2p_blank = cand
+    elif w2p_raw is not None and len(w2p_raw) == len(norm) + 2 and sum(w2p_raw) == len(phone_ids):
+        w2p_blank = list(w2p_raw)
 
-    return phone_ids, tone_ids, lang_ids
+    return phone_ids, tone_ids, lang_ids, norm, w2p_blank
 
 
 def generate_path_np(duration, mask):
@@ -209,6 +224,8 @@ class MygoOvEngine:
         self.cfg = cfg
         self.model_dir = model_dir
         self.static_ty = int(cfg.get("static_ty", 448))
+        self.bert_static_seq = int(cfg.get("bert_static_seq", 96))
+        self.want_bert = bool(cfg.get("use_bert", True))
         self.default_speaker = cfg.get("speaker", "そよ")
         self.default_length_scale = float(cfg.get("length_scale", 1.22))
         self.default_noise_scale = float(cfg.get("noise_scale", 0.6))
@@ -217,6 +234,7 @@ class MygoOvEngine:
         self.ready = False
         self.error = None
         self.active_device = "uninitialized"
+        self.bert_device = "disabled"
         self.use_static_gpu = False
         self.sample_rate = 44100
         self.add_blank = True
@@ -224,11 +242,122 @@ class MygoOvEngine:
         self.inter_channels = 192
         self.gin_channels = 512
         self.spk2id = {}
+        self.vocab = None
+        self.unk_id = 100
+        self.cls_id = 101
+        self.sep_id = 102
         self.sess_enc = None
         self.sess_flow = None
         self.ov_dec = None
+        self.ov_bert = None
         self.lock = threading.Lock()
         self.cancel_gen = 0
+
+    def _load_bert(self, ov, avail, want_gpu):
+        if not self.want_bert:
+            self.bert_device = "disabled"
+            return
+        bert_path = os.path.join(self.model_dir, "zh_bert.onnx")
+        vocab_path = os.path.join(self.model_dir, "vocab.txt")
+        if not (os.path.exists(bert_path) and os.path.exists(vocab_path)):
+            print("[mygo_ov] zh_bert.onnx or vocab.txt not found; using zero-BERT", flush=True)
+            self.bert_device = "zero"
+            return
+        try:
+            vocab = {}
+            with open(vocab_path, "r", encoding="utf-8") as f:
+                for idx, line in enumerate(f):
+                    vocab[line.rstrip("\n")] = idx
+            self.vocab = vocab
+            self.unk_id = vocab.get("[UNK]", 100)
+            self.cls_id = vocab.get("[CLS]", 101)
+            self.sep_id = vocab.get("[SEP]", 102)
+
+            b_core = ov.Core()
+            b_cache = os.path.join(TTS_DIR, "ov_cache_bert_f16")
+            os.makedirs(b_cache, exist_ok=True)
+            b_core.set_property({"CACHE_DIR": b_cache})
+
+            b_model = b_core.read_model(bert_path)
+            S = self.bert_static_seq
+            if want_gpu:
+                try:
+                    b_model_gpu = b_core.read_model(bert_path)
+                    b_model_gpu.reshape(
+                        {
+                            "input_ids": [1, S],
+                            "attention_mask": [1, S],
+                            "token_type_ids": [1, S],
+                        }
+                    )
+                    print(
+                        f"[mygo_ov] compiling static zh_bert (seq={S}) on GPU FP16...",
+                        flush=True,
+                    )
+                    self.ov_bert = b_core.compile_model(
+                        b_model_gpu,
+                        "GPU",
+                        {
+                            "INFERENCE_PRECISION_HINT": "f16",
+                            "PERFORMANCE_HINT": "LATENCY",
+                        },
+                    )
+                    self.bert_device = "GPU"
+                    return
+                except Exception as ge:
+                    print(f"[mygo_ov] zh_bert GPU compile failed, falling back to CPU: {ge}", flush=True)
+
+            print("[mygo_ov] compiling dynamic zh_bert on CPU FP32 (4 threads)...", flush=True)
+            self.ov_bert = b_core.compile_model(
+                b_model,
+                "CPU",
+                {
+                    "INFERENCE_PRECISION_HINT": "f32",
+                    "INFERENCE_NUM_THREADS": "4",
+                },
+            )
+            self.bert_device = "CPU"
+        except Exception as e:
+            print(f"[mygo_ov] zh_bert load error (falling back to zero-BERT): {e}", flush=True)
+            self.ov_bert = None
+            self.bert_device = "zero"
+
+    def _compute_zh_bert(self, norm_text, w2p_blank, T):
+        if self.ov_bert is None or not w2p_blank or self.vocab is None:
+            return np.zeros((1, 1024, T), dtype=np.float32)
+        if len(norm_text) + 2 > self.bert_static_seq and self.bert_device == "GPU":
+            return np.zeros((1, 1024, T), dtype=np.float32)
+        try:
+            ids = (
+                [self.cls_id]
+                + [self.vocab.get(ch.lower(), self.unk_id) for ch in norm_text]
+                + [self.sep_id]
+            )
+            n = len(ids)
+            if self.bert_device == "GPU":
+                S = self.bert_static_seq
+                inp = np.zeros((1, S), dtype=np.int64)
+                mask = np.zeros((1, S), dtype=np.int64)
+                ttype = np.zeros((1, S), dtype=np.int64)
+                inp[0, :n] = ids
+                mask[0, :n] = 1
+            else:
+                inp = np.array([ids], dtype=np.int64)
+                mask = np.ones((1, n), dtype=np.int64)
+                ttype = np.zeros((1, n), dtype=np.int64)
+            hid = np.asarray(
+                self.ov_bert([inp, mask, ttype])[self.ov_bert.output(0)], dtype=np.float32
+            )[0, :n, :]
+            if not np.isfinite(hid).all():
+                return np.zeros((1, 1024, T), dtype=np.float32)
+            feats = [np.repeat(hid[i : i + 1], w2p_blank[i], axis=0) for i in range(len(w2p_blank))]
+            out = np.concatenate(feats, axis=0).T[None, :, :].astype(np.float32)
+            if out.shape[2] != T:
+                return np.zeros((1, 1024, T), dtype=np.float32)
+            return out
+        except Exception as e:
+            print(f"[mygo_ov] zh_bert infer warning: {e}", flush=True)
+            return np.zeros((1, 1024, T), dtype=np.float32)
 
     def load(self):
         t0 = time.time()
@@ -315,6 +444,9 @@ class MygoOvEngine:
                 self.active_device = "CPU"
                 self.use_static_gpu = False
 
+            # Optional real Chinese RoBERTa BERT (OpenVINO GPU FP16 / CPU FP32)
+            self._load_bert(ov, avail, want_gpu)
+
             # Warmup once
             _ = self._synth_one("你好。", self.default_speaker, self.default_length_scale)
 
@@ -322,7 +454,8 @@ class MygoOvEngine:
             self.error = None
             print(
                 f"[mygo_ov] READY in {time.time() - t0:.2f}s device={self.active_device} "
-                f"static_ty={self.static_ty if self.use_static_gpu else 0} spk={self.default_speaker}",
+                f"bert={self.bert_device} static_ty={self.static_ty if self.use_static_gpu else 0} "
+                f"spk={self.default_speaker}",
                 flush=True,
             )
         except Exception as e:
@@ -343,7 +476,9 @@ class MygoOvEngine:
             return np.asarray(res[self.ov_dec.output(0)], dtype=np.float32)[0, 0]
 
     def _synth_one(self, text, speaker, length_scale, depth=0):
-        phone, tone, language = clean_and_encode_zh(text, add_blank=self.add_blank)
+        phone, tone, language, norm_text, w2p_blank = clean_and_encode_zh(
+            text, add_blank=self.add_blank
+        )
         if not phone:
             return np.zeros((0,), dtype=np.float32)
 
@@ -355,6 +490,7 @@ class MygoOvEngine:
         tone_arr = np.array([tone], dtype=np.int64)
         lang_arr = np.array([language], dtype=np.int64)
         zeros_b = np.zeros((1, 1024, T), dtype=np.float32)
+        zh_bert = self._compute_zh_bert(norm_text, w2p_blank, T)
 
         m_p, logs_p, x_mask, logw, g = self.sess_enc.run(
             None,
@@ -364,7 +500,7 @@ class MygoOvEngine:
                 "sid": sid,
                 "tone": tone_arr,
                 "language": lang_arr,
-                "bert": zeros_b,
+                "bert": zh_bert,
                 "ja_bert": zeros_b,
                 "en_bert": zeros_b,
             },
@@ -441,6 +577,8 @@ class Handler(BaseHTTPRequestHandler):
                     "ready": ENGINE.ready,
                     "engine": "mygo_ov",
                     "device": ENGINE.active_device,
+                    "use_bert": bool(ENGINE.ov_bert is not None),
+                    "bert_device": ENGINE.bert_device,
                     "speaker": ENGINE.default_speaker,
                     "sample_rate": ENGINE.sample_rate,
                     "static_ty": ENGINE.static_ty if ENGINE.use_static_gpu else 0,
@@ -493,7 +631,7 @@ class Handler(BaseHTTPRequestHandler):
             dur = float(len(audio)) / float(ENGINE.sample_rate)
             rtf = elapsed / dur if dur > 0 else 0.0
             print(
-                f"[mygo_ov] dev={ENGINE.active_device} dur={dur:.2f}s el={elapsed:.3f}s rtf={rtf:.3f} text={text[:40]}",
+                f"[mygo_ov] dev={ENGINE.active_device} bert={ENGINE.bert_device} dur={dur:.2f}s el={elapsed:.3f}s rtf={rtf:.3f} text={text[:40]}",
                 flush=True,
             )
             wav_bytes = pcm_to_wav_bytes(audio, ENGINE.sample_rate)
