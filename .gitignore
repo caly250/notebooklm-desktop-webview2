@@ -12,3 +12,13 @@ __pycache__/
 bin/
 obj/
 .vs/
+
+# ZipVoice TTS local env, models & personal voice reference
+tts/.venv/
+tts/python/
+tts/models/
+tts/config.json
+tts/ref.*
+*.onnx
+*.tar.bz2
+*.wav
