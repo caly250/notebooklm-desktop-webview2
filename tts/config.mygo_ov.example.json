@@ -1,10 +1,11 @@
 {
   "engine": "mygo_ov",
-  "model_dir": "mygo_v23",
-  "speaker": "三月七1",
+  "model_dir": "soyo_zh_v23",
+  "speaker": "soyo_zh",
   "device": "auto",
-  "length_scale": 1.22,
-  "noise_scale": 0.6,
+  "length_scale": 0.95,
+  "noise_scale": 0.3,
+  "clarity_db": 3.5,
   "static_ty": 448,
   "port": 18765,
   "debug_port": 18766

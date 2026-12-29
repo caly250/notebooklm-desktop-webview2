@@ -21,6 +21,7 @@ HTTP API (compatible with NotebookLM Desktop WebView2 wrapper):
 import argparse
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -53,6 +54,7 @@ def load_server_config():
         "static_ty": 448,
         "use_bert": True,
         "bert_static_seq": 96,
+        "clarity_db": 0.0,
     }
     if os.path.exists(CONFIG_PATH):
         try:
@@ -68,6 +70,7 @@ def load_server_config():
                 "static_ty",
                 "use_bert",
                 "bert_static_seq",
+                "clarity_db",
             ):
                 if k in data and data[k] is not None:
                     cfg[k] = data[k]
@@ -92,7 +95,7 @@ SYMBOL_TO_ID = {s: i for i, s in enumerate(symbols)}
 
 # Pure-ZH crisp pronunciation mapping (avoids untrained EN/JP zero-BERT artifacts)
 LETTER_ZH = {
-    "A": "诶", "B": "逼", "C": "西", "D": "迪", "E": "伊", "F": "艾夫", "G": "吉",
+    "A": "诶", "B": "必", "C": "西", "D": "迪", "E": "一", "F": "艾夫", "G": "吉",
     "H": "艾尺", "I": "艾", "J": "杰", "K": "开", "L": "艾勒", "M": "艾姆", "N": "恩",
     "O": "欧", "P": "批", "Q": "丘", "R": "阿尔", "S": "艾丝", "T": "踢", "U": "优",
     "V": "维", "W": "达布溜", "X": "艾克斯", "Y": "歪", "Z": "贼",
@@ -120,12 +123,13 @@ def ascii_to_zh(text):
         if up in WORD_ZH:
             return WORD_ZH[up]
         if len(w) <= 5:
-            return "、".join(LETTER_ZH.get(ch, ch) for ch in up)
+            return "，" + "，".join(LETTER_ZH.get(ch, ch) for ch in up) + "，"
         return ""
 
     s = re.sub(r"[A-Za-z]+", repl, text)
+    s = re.sub(r"[，、]+", lambda m: "，" if "，" in m.group(0) else m.group(0), s)
     s = re.sub(r"([，。、！？；])\1+", r"\1", s)
-    s = s.replace("，、", "，").replace("、，", "，")
+    s = re.sub(r"^，+|，+$", "", s)
     return s
 
 
@@ -188,6 +192,27 @@ def generate_path_np(duration, mask):
     return path[:, None, :, :] * mask
 
 
+def apply_vocal_clarity(audio, sr=44100, shelf_hz=3200.0, gain_db=3.5, hp_hz=85.0):
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.size < 64 or gain_db <= 0.0:
+        return arr
+    x = arr.astype(np.float64)
+    n = x.size
+    freqs = np.fft.rfftfreq(n, d=1.0 / float(sr))
+    # Smooth 2nd-order high-pass (clean low-end mud) + smooth high-shelf presence lift
+    hp = 1.0 / np.sqrt(1.0 + (hp_hz / np.maximum(freqs, 1.0)) ** 4)
+    hp[0] = 0.0
+    g_lin = 10.0 ** (gain_db / 20.0)
+    t = (freqs / shelf_hz) ** 2
+    shelf = 1.0 + (g_lin - 1.0) * (t / (1.0 + t))
+    spec = np.fft.rfft(x) * (hp * shelf)
+    y = np.fft.irfft(spec, n=n)
+    pk = float(np.max(np.abs(y)))
+    if pk > 0.95:
+        y = y * (0.95 / pk)
+    return y.astype(np.float32)
+
+
 def pcm_to_wav_bytes(audio, sr):
     arr = np.clip(np.asarray(audio, dtype=np.float32), -1.0, 1.0)
     pcm = (arr * 32767.0).astype(np.int16)
@@ -229,6 +254,7 @@ class MygoOvEngine:
         self.default_speaker = cfg.get("speaker", "そよ")
         self.default_length_scale = float(cfg.get("length_scale", 1.22))
         self.default_noise_scale = float(cfg.get("noise_scale", 0.6))
+        self.clarity_db = float(cfg.get("clarity_db", 0.0))
         self.requested_device = str(cfg.get("device", "auto")).upper()
 
         self.ready = False
@@ -546,6 +572,8 @@ class MygoOvEngine:
                 return None, 0.0
             t0 = time.time()
             audio = self._synth_one(text, spk, ls)
+            if self.clarity_db > 0.0 and audio is not None and len(audio) > 0:
+                audio = apply_vocal_clarity(audio, sr=self.sample_rate, gain_db=self.clarity_db)
             elapsed = time.time() - t0
             return audio, elapsed
 
