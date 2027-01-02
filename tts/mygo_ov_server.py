@@ -91,6 +91,43 @@ if os.path.isdir(MODEL_DIR) and MODEL_DIR not in sys.path:
 from text.symbols import symbols
 from text import chinese as zh_frontend
 
+# Fix common TCM / classical Chinese polyphones misread by default pypinyin/jieba
+try:
+    import jieba as _jieba
+    from pypinyin import load_phrases_dict as _load_phrases_dict
+
+    _TCM_WORDS = [
+        "而恶",
+        "恶抑郁",
+        "喜条达而恶",
+        "喜条达而恶抑郁",
+        "恶寒",
+        "恶风",
+        "恶热",
+        "恶湿",
+        "恶燥",
+        "恶暑",
+    ]
+    for _w in _TCM_WORDS:
+        _jieba.add_word(_w, freq=1000000)
+    _load_phrases_dict(
+        {
+            "喜条达而恶": [["xǐ"], ["tiáo"], ["dá"], ["ér"], ["wù"]],
+            "喜条达而恶抑郁": [["xǐ"], ["tiáo"], ["dá"], ["ér"], ["wù"], ["yì"], ["yù"]],
+            "而恶": [["ér"], ["wù"]],
+            "恶抑郁": [["wù"], ["yì"], ["yù"]],
+            "恶寒": [["wù"], ["hán"]],
+            "恶风": [["wù"], ["fēng"]],
+            "恶热": [["wù"], ["rè"]],
+            "恶湿": [["wù"], ["shī"]],
+            "恶燥": [["wù"], ["zào"]],
+            "恶暑": [["wù"], ["shǔ"]],
+        },
+        style="default",
+    )
+except Exception as _pe:
+    print(f"[mygo_ov] polyphone dict warning: {_pe}", flush=True)
+
 SYMBOL_TO_ID = {s: i for i, s in enumerate(symbols)}
 
 # Pure-ZH crisp pronunciation mapping (avoids untrained EN/JP zero-BERT artifacts)
@@ -192,25 +229,54 @@ def generate_path_np(duration, mask):
     return path[:, None, :, :] * mask
 
 
-def apply_vocal_clarity(audio, sr=44100, shelf_hz=3200.0, gain_db=3.5, hp_hz=85.0):
+def apply_vocal_clarity(audio, sr=44100, presence_hz=2500.0, gain_db=2.5, hp_hz=105.0, mud_hz=260.0, mud_db=-1.8):
     arr = np.asarray(audio, dtype=np.float32)
     if arr.size < 64 or gain_db <= 0.0:
         return arr
     x = arr.astype(np.float64)
     n = x.size
     freqs = np.fft.rfftfreq(n, d=1.0 / float(sr))
-    # Smooth 2nd-order high-pass (clean low-end mud) + smooth high-shelf presence lift
-    hp = 1.0 / np.sqrt(1.0 + (hp_hz / np.maximum(freqs, 1.0)) ** 4)
+    f_safe = np.maximum(freqs, 1.0)
+    # 1) Smooth 2nd-order high-pass (remove low-end rumble/boom)
+    hp = 1.0 / np.sqrt(1.0 + (hp_hz / f_safe) ** 4)
     hp[0] = 0.0
+    # 2) Gentle low-mid de-mud dip around 260 Hz (reduce boxiness/muffled tone)
+    mud_lin = 10.0 ** (mud_db / 20.0)
+    mud_bell = np.exp(-0.5 * (np.log2(f_safe / mud_hz) / 0.75) ** 2)
+    mud_eq = 1.0 + (mud_lin - 1.0) * mud_bell
+    # 3) Smooth presence bell around 2.5 kHz (clarify consonants without boosting harsh 6kHz+ hiss)
     g_lin = 10.0 ** (gain_db / 20.0)
-    t = (freqs / shelf_hz) ** 2
-    shelf = 1.0 + (g_lin - 1.0) * (t / (1.0 + t))
-    spec = np.fft.rfft(x) * (hp * shelf)
+    pres_bell = np.exp(-0.5 * (np.log2(f_safe / presence_hz) / 0.95) ** 2)
+    pres_eq = 1.0 + (g_lin - 1.0) * pres_bell
+    # 4) Soft roll-off above 10 kHz? Keep natural highs untouched
+    spec = np.fft.rfft(x) * (hp * mud_eq * pres_eq)
     y = np.fft.irfft(spec, n=n)
     pk = float(np.max(np.abs(y)))
     if pk > 0.95:
         y = y * (0.95 / pk)
     return y.astype(np.float32)
+
+
+def join_audio_chunks(chunks, sr=44100, pause_ms=80, fade_ms=8):
+    valid = [c for c in chunks if c is not None and len(c) > 0]
+    if not valid:
+        return np.zeros((0,), dtype=np.float32)
+    if len(valid) == 1:
+        return valid[0]
+    fade_n = min(int(sr * fade_ms / 1000.0), 512)
+    gap = np.zeros((int(sr * pause_ms / 1000.0),), dtype=np.float32)
+    out = []
+    for i, c in enumerate(valid):
+        seg = np.asarray(c, dtype=np.float32).copy()
+        if fade_n > 1 and seg.size > fade_n * 2:
+            if i > 0:
+                seg[:fade_n] *= np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+            if i < len(valid) - 1:
+                seg[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+        out.append(seg)
+        if i < len(valid) - 1:
+            out.append(gap)
+    return np.concatenate(out)
 
 
 def pcm_to_wav_bytes(audio, sr):
@@ -279,7 +345,7 @@ class MygoOvEngine:
         self.lock = threading.Lock()
         self.cancel_gen = 0
 
-    def _load_bert(self, ov, avail, want_gpu):
+    def _load_bert(self, ov, avail, want_gpu, gpu_dev=None):
         if not self.want_bert:
             self.bert_device = "disabled"
             return
@@ -300,7 +366,7 @@ class MygoOvEngine:
             self.sep_id = vocab.get("[SEP]", 102)
 
             b_core = ov.Core()
-            b_cache = os.path.join(TTS_DIR, "ov_cache_bert_f16")
+            b_cache = os.path.join(TTS_DIR, "ov_cache_bert_f16_" + (gpu_dev.replace(".", "_") if want_gpu and gpu_dev else "cpu"))
             os.makedirs(b_cache, exist_ok=True)
             b_core.set_property({"CACHE_DIR": b_cache})
 
@@ -322,7 +388,7 @@ class MygoOvEngine:
                     )
                     self.ov_bert = b_core.compile_model(
                         b_model_gpu,
-                        "GPU",
+                        gpu_dev or "GPU",
                         {
                             "INFERENCE_PRECISION_HINT": "f16",
                             "PERFORMANCE_HINT": "LATENCY",
@@ -372,8 +438,18 @@ class MygoOvEngine:
                 mask = np.ones((1, n), dtype=np.int64)
                 ttype = np.zeros((1, n), dtype=np.int64)
             hid = np.asarray(
-                self.ov_bert([inp, mask, ttype])[self.ov_bert.output(0)], dtype=np.float32
-            )[0, :n, :]
+                self.ov_bert(
+                    {
+                        "input_ids": inp,
+                        "token_type_ids": ttype,
+                        "attention_mask": mask,
+                    }
+                )[self.ov_bert.output(0)],
+                dtype=np.float32,
+            )
+            if hid.ndim == 3:
+                hid = hid[0]
+            hid = hid[:n, :]
             if not np.isfinite(hid).all():
                 return np.zeros((1, 1024, T), dtype=np.float32)
             feats = [np.repeat(hid[i : i + 1], w2p_blank[i], axis=0) for i in range(len(w2p_blank))]
@@ -407,7 +483,7 @@ class MygoOvEngine:
 
             print("[mygo_ov] loading enc_dp + flow on ORT CPU (4 threads)...", flush=True)
             so = ort.SessionOptions()
-            so.intra_op_num_threads = 4
+            so.intra_op_num_threads = 8
             so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             self.sess_enc = ort.InferenceSession(
                 enc_path, sess_options=so, providers=["CPUExecutionProvider"]
@@ -420,14 +496,33 @@ class MygoOvEngine:
             import openvino as ov
 
             core = ov.Core()
-            cache_dir = os.path.join(TTS_DIR, "ov_cache_dec_f32")
-            os.makedirs(cache_dir, exist_ok=True)
-            core.set_property({"CACHE_DIR": cache_dir})
             avail = list(core.available_devices)
             print(f"[mygo_ov] OpenVINO devices={avail}", flush=True)
 
+            # Prefer AMD dGPU (gfx/radeon) over Intel iGPU; OV names them GPU.0/GPU.1...
+            gpu_dev = None
+            for d in avail:
+                if not d.startswith("GPU"):
+                    continue
+                try:
+                    name = str(core.get_property(d, "FULL_DEVICE_NAME")).lower()
+                except Exception:
+                    name = ""
+                if any(k in name for k in ("gfx", "amd", "radeon")):
+                    gpu_dev = d
+                    break
+            if gpu_dev is None:
+                for d in avail:
+                    if d.startswith("GPU"):
+                        gpu_dev = d
+                        break
+            print(f"[mygo_ov] picked GPU device: {gpu_dev}", flush=True)
+
+            # NOTE: do NOT set CACHE_DIR here — the OV AMD GPU plugin (gfx1100)
+            # hard-crashes ('utf-8' codec / native segfault) when reading or
+            # writing its compile cache. Fresh compile each start costs ~19s.
             model = core.read_model(dec_path)
-            want_gpu = self.requested_device in ("AUTO", "GPU") and "GPU" in avail
+            want_gpu = self.requested_device in ("AUTO", "GPU") and gpu_dev is not None
 
             compiled = False
             if want_gpu:
@@ -440,12 +535,12 @@ class MygoOvEngine:
                         }
                     )
                     print(
-                        f"[mygo_ov] compiling static vits_dec (Ty={self.static_ty}) on GPU FP32...",
+                        f"[mygo_ov] compiling static vits_dec (Ty={self.static_ty}) on {gpu_dev} FP32...",
                         flush=True,
                     )
                     self.ov_dec = core.compile_model(
                         model_gpu,
-                        "GPU",
+                        gpu_dev,
                         {
                             "INFERENCE_PRECISION_HINT": "f32",
                             "PERFORMANCE_HINT": "LATENCY",
@@ -471,7 +566,7 @@ class MygoOvEngine:
                 self.use_static_gpu = False
 
             # Optional real Chinese RoBERTa BERT (OpenVINO GPU FP16 / CPU FP32)
-            self._load_bert(ov, avail, want_gpu)
+            self._load_bert(ov, avail, want_gpu, gpu_dev)
 
             # Warmup once
             _ = self._synth_one("你好。", self.default_speaker, self.default_length_scale)
@@ -544,7 +639,7 @@ class MygoOvEngine:
                         for p in parts
                         if p
                     ]
-                    return np.concatenate(chunks) if chunks else np.zeros((0,), dtype=np.float32)
+                    return join_audio_chunks(chunks, sr=self.sample_rate)
             y_len = self.static_ty
 
         y_mask = np.ones((1, 1, y_len), dtype=np.float32)
